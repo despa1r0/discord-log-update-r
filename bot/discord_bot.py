@@ -49,11 +49,19 @@ def _format_empty_tasks_message(statuses: tuple[str, ...]) -> str:
     return f'Нечего публиковать: в Notion нет задач с полем "Для игроков" (статусы: {joined})'
 
 
-def _has_allowed_role(interaction: discord.Interaction, allowed_role_id: int) -> bool:
+def _has_allowed_role(interaction: discord.Interaction, allowed_role_ids: tuple[int, ...]) -> bool:
     user = interaction.user
     if not isinstance(user, discord.Member):
         return False
-    return any(role.id == allowed_role_id for role in user.roles)
+    allowed_set = set(allowed_role_ids)
+    return any(role.id in allowed_set for role in user.roles)
+
+
+def _format_user_role_ids(interaction: discord.Interaction) -> str:
+    user = interaction.user
+    if not isinstance(user, discord.Member):
+        return "(not a Member)"
+    return ", ".join(str(role.id) for role in user.roles) or "(none)"
 
 
 class PreviewView(discord.ui.View):
@@ -120,8 +128,8 @@ class PreviewView(discord.ui.View):
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)
 
-        # Resolve target channel
-        channel_id = self.bot.config.update_channel_id
+        # Resolve target channel (matching current guild when multiple UPDATE_CHANNEL_IDs are configured)
+        channel_id = await self.bot.resolve_update_channel_id(interaction.guild_id)
         channel: discord.abc.GuildChannel | discord.Thread | discord.abc.PrivateChannel | None = (
             self.bot.get_channel(channel_id)
         )
@@ -416,12 +424,12 @@ class UpdateLoggerBot(discord.Client):
         self._register_commands()
 
     def _register_commands(self) -> None:
-        guild = discord.Object(id=self.config.guild_id)
+        guilds = [discord.Object(id=gid) for gid in self.config.guild_ids]
 
         @self.tree.command(
             name="update",
             description="Собрать и опубликовать апдейт-лог из Notion",
-            guild=guild,
+            guilds=guilds,
         )
         @app_commands.describe(
             title="Заголовок апдейта (по умолчанию Update DD.MM)",
@@ -435,7 +443,7 @@ class UpdateLoggerBot(discord.Client):
         @self.tree.command(
             name="statuses",
             description="Настроить статусы Notion, из которых бот берёт задачи",
-            guild=guild,
+            guilds=guilds,
         )
         @app_commands.describe(
             statuses="Необязательно: статусы через запятую (например: На проверке, Готово)",
@@ -449,7 +457,7 @@ class UpdateLoggerBot(discord.Client):
         @self.tree.command(
             name="news_config",
             description="Настроить приветствие, фото-баннер и автопостинг новостей",
-            guild=guild,
+            guilds=guilds,
         )
         @app_commands.describe(
             greeting="Приветствие над embed (поддерживает @everyone и \\n; укажите '-' чтобы убрать)",
@@ -488,22 +496,27 @@ class UpdateLoggerBot(discord.Client):
                 logger.warning("Failed to send error response to user %s.", interaction.user)
 
     async def setup_hook(self) -> None:
-        guild = discord.Object(id=self.config.guild_id)
-        synced = await self.tree.sync(guild=guild)
-        logger.info(
-            "Synced %d slash command(s) to guild %d: %s",
-            len(synced),
-            self.config.guild_id,
-            ", ".join(f"/{cmd.name}" for cmd in synced) or "(none)",
-        )
-        if self.config.news_channel_id is not None:
+        for guild_id in self.config.guild_ids:
+            guild = discord.Object(id=guild_id)
+            try:
+                synced = await self.tree.sync(guild=guild)
+                logger.info(
+                    "Synced %d slash command(s) to guild %d: %s",
+                    len(synced),
+                    guild_id,
+                    ", ".join(f"/{cmd.name}" for cmd in synced) or "(none)",
+                )
+            except discord.HTTPException as exc:
+                logger.error("Failed to sync slash commands to guild %d: %s", guild_id, exc)
+
+        if self.config.news_channel_ids:
             self._news_poll_task = asyncio.create_task(
                 self._news_poll_loop(),
                 name="notion-news-poller",
             )
             logger.info(
-                "Started automatic Notion news poller for channel %d (interval=%ds).",
-                self.config.news_channel_id,
+                "Started automatic Notion news poller for channel(s) %s (interval=%ds).",
+                ", ".join(str(cid) for cid in self.config.news_channel_ids),
                 self.config.news_poll_interval_seconds,
             )
         else:
@@ -512,15 +525,33 @@ class UpdateLoggerBot(discord.Client):
     async def on_ready(self) -> None:
         assert self.user is not None
         logger.info(
-            "Bot started as %s (id=%d) | guild=%d | update_channel=%d | news_channel=%s | timezone=%s | statuses=%s",
+            "Bot started as %s (id=%d) | guilds=%s | update_channels=%s | news_channels=%s | timezone=%s | statuses=%s",
             self.user,
             self.user.id,
-            self.config.guild_id,
-            self.config.update_channel_id,
-            self.config.news_channel_id if self.config.news_channel_id is not None else "disabled",
+            ",".join(str(gid) for gid in self.config.guild_ids),
+            ",".join(str(cid) for cid in self.config.update_channel_ids),
+            ",".join(str(cid) for cid in self.config.news_channel_ids) or "disabled",
             self.config.timezone_name,
             ", ".join(self.settings.get_statuses()),
         )
+
+    async def resolve_update_channel_id(self, guild_id: int | None) -> int:
+        """Pick the UPDATE_CHANNEL_ID belonging to the current guild when multiple are configured."""
+        if len(self.config.update_channel_ids) == 1 or guild_id is None:
+            return self.config.update_channel_ids[0]
+
+        for channel_id in self.config.update_channel_ids:
+            channel = self.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(channel_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+            channel_guild = getattr(channel, "guild", None)
+            if channel_guild is not None and getattr(channel_guild, "id", None) == guild_id:
+                return channel_id
+
+        return self.config.update_channel_ids[0]
 
     async def close(self) -> None:
         logger.info("Shutting down bot and closing Notion HTTP client.")
@@ -568,9 +599,9 @@ class UpdateLoggerBot(discord.Client):
             await asyncio.sleep(self.config.news_poll_interval_seconds)
 
     async def poll_and_publish_news_once(self) -> bool:
-        """Poll Notion once and automatically publish any matching tasks to NEWS_CHANNEL_ID."""
-        channel_id = self.config.news_channel_id
-        if channel_id is None:
+        """Poll Notion once and automatically publish matching tasks to all NEWS_CHANNEL_IDs."""
+        channel_ids = self.config.news_channel_ids
+        if not channel_ids:
             return False
 
         news_settings = self.settings.get_news_settings()
@@ -597,10 +628,6 @@ class UpdateLoggerBot(discord.Client):
             if not batch.lines:
                 return False
 
-            channel = await self._resolve_messageable_channel(channel_id)
-            if channel is None:
-                return False
-
             image_path = self.settings.get_news_image_path()
             image_url = f"attachment://{image_path.name}" if image_path is not None else None
             try:
@@ -613,57 +640,73 @@ class UpdateLoggerBot(discord.Client):
                 logger.error("Auto-post embeds exceed Discord limits: %s", exc)
                 return False
 
-            send_kwargs: dict[str, Any] = {
-                "embeds": public_embeds,
-                "allowed_mentions": discord.AllowedMentions(
-                    everyone=True,
-                    roles=True,
-                    users=True,
-                ),
-            }
-            if news_settings.greeting:
-                send_kwargs["content"] = news_settings.greeting
-            if image_path is not None:
-                send_kwargs["file"] = discord.File(image_path, filename=image_path.name)
+            published_channels = 0
+            for channel_id in channel_ids:
+                channel = await self._resolve_messageable_channel(channel_id)
+                if channel is None:
+                    continue
 
-            try:
-                sent_message = await channel.send(**send_kwargs)
-            except discord.Forbidden:
-                logger.error(
-                    "Missing permissions to send auto-news in channel %d (check Send Messages / Embed Links / Attach Files).",
-                    channel_id,
-                )
-                return False
-            except discord.HTTPException as exc:
-                logger.error("Discord HTTP error auto-posting news to channel %d: %s", channel_id, exc)
-                return False
+                send_kwargs: dict[str, Any] = {
+                    "embeds": public_embeds,
+                    "allowed_mentions": discord.AllowedMentions(
+                        everyone=True,
+                        roles=True,
+                        users=True,
+                    ),
+                }
+                if news_settings.greeting:
+                    send_kwargs["content"] = news_settings.greeting
+                if image_path is not None:
+                    send_kwargs["file"] = discord.File(image_path, filename=image_path.name)
 
-            logger.info(
-                "Auto-published news %r to channel %d (message_id=%d, lines=%d, tasks=%d, greeting=%s, image=%s).",
-                batch.title,
-                channel_id,
-                sent_message.id,
-                len(batch.lines),
-                len(batch.tasks),
-                bool(news_settings.greeting),
-                image_path.name if image_path else "none",
-            )
-
-            if isinstance(channel, discord.TextChannel) and channel.is_news():
                 try:
-                    await sent_message.publish()
-                    logger.info(
-                        "Crossposted auto-news message %d in announcement channel %d.",
-                        sent_message.id,
+                    sent_message = await channel.send(**send_kwargs)
+                except discord.Forbidden:
+                    logger.error(
+                        "Missing permissions to send auto-news in channel %d "
+                        "(check Send Messages / Embed Links / Attach Files).",
                         channel_id,
                     )
-                except (discord.Forbidden, discord.HTTPException) as exc:
-                    logger.warning(
-                        "Could not crosspost auto-news message %d in channel %d: %s",
-                        sent_message.id,
+                    continue
+                except discord.HTTPException as exc:
+                    logger.error(
+                        "Discord HTTP error auto-posting news to channel %d: %s",
                         channel_id,
                         exc,
                     )
+                    continue
+
+                published_channels += 1
+                logger.info(
+                    "Auto-published news %r to channel %d (message_id=%d, lines=%d, tasks=%d, greeting=%s, image=%s).",
+                    batch.title,
+                    channel_id,
+                    sent_message.id,
+                    len(batch.lines),
+                    len(batch.tasks),
+                    bool(news_settings.greeting),
+                    image_path.name if image_path else "none",
+                )
+
+                if isinstance(channel, discord.TextChannel) and channel.is_news():
+                    try:
+                        await sent_message.publish()
+                        logger.info(
+                            "Crossposted auto-news message %d in announcement channel %d.",
+                            sent_message.id,
+                            channel_id,
+                        )
+                    except (discord.Forbidden, discord.HTTPException) as exc:
+                        logger.warning(
+                            "Could not crosspost auto-news message %d in channel %d: %s",
+                            sent_message.id,
+                            channel_id,
+                            exc,
+                        )
+
+            if published_channels == 0:
+                logger.error("Auto-post failed for all configured NEWS_CHANNEL_IDs; Notion not updated.")
+                return False
 
             published_at = datetime.now(self.config.timezone)
             release_label = format_release_label(batch.title, published_at)
@@ -674,15 +717,19 @@ class UpdateLoggerBot(discord.Client):
                     self._skip_autopost_page_ids.add(failed_task.page_id)
                     failed_ids.append(failed_task.display_id)
                 logger.error(
-                    "Auto-post published to Discord but failed to update Notion 'Релиз' for: %s. "
+                    "Auto-post published to %d/%d channel(s) but failed to update Notion 'Релиз' for: %s. "
                     "Skipping those pages until bot restart to prevent duplicate posts.",
+                    published_channels,
+                    len(channel_ids),
                     ", ".join(failed_ids),
                 )
             else:
                 logger.info(
-                    "Auto-post marked %d Notion task(s) with release label %r.",
+                    "Auto-post marked %d Notion task(s) with release label %r (published to %d/%d channel(s)).",
                     len(batch.tasks),
                     release_label,
+                    published_channels,
+                    len(channel_ids),
                 )
             return True
 
@@ -698,12 +745,13 @@ class UpdateLoggerBot(discord.Client):
             raw_title,
         )
 
-        if not _has_allowed_role(interaction, self.config.allowed_role_id):
+        if not _has_allowed_role(interaction, self.config.allowed_role_ids):
             logger.warning(
-                "Access denied for /update: user %s (%d) lacks role %d.",
+                "Access denied for /update: user %s (%d) has roles [%s], required one of [%s].",
                 interaction.user,
                 interaction.user.id,
-                self.config.allowed_role_id,
+                _format_user_role_ids(interaction),
+                ", ".join(str(rid) for rid in self.config.allowed_role_ids),
             )
             await interaction.response.send_message(
                 "У вас нет прав для использования этой команды.",
@@ -775,12 +823,13 @@ class UpdateLoggerBot(discord.Client):
             raw_statuses,
         )
 
-        if not _has_allowed_role(interaction, self.config.allowed_role_id):
+        if not _has_allowed_role(interaction, self.config.allowed_role_ids):
             logger.warning(
-                "Access denied for /statuses: user %s (%d) lacks role %d.",
+                "Access denied for /statuses: user %s (%d) has roles [%s], required one of [%s].",
                 interaction.user,
                 interaction.user.id,
-                self.config.allowed_role_id,
+                _format_user_role_ids(interaction),
+                ", ".join(str(rid) for rid in self.config.allowed_role_ids),
             )
             await interaction.response.send_message(
                 "У вас нет прав для использования этой команды.",
@@ -898,12 +947,13 @@ class UpdateLoggerBot(discord.Client):
             enabled,
         )
 
-        if not _has_allowed_role(interaction, self.config.allowed_role_id):
+        if not _has_allowed_role(interaction, self.config.allowed_role_ids):
             logger.warning(
-                "Access denied for /news_config: user %s (%d) lacks role %d.",
+                "Access denied for /news_config: user %s (%d) has roles [%s], required one of [%s].",
                 interaction.user,
                 interaction.user.id,
-                self.config.allowed_role_id,
+                _format_user_role_ids(interaction),
+                ", ".join(str(rid) for rid in self.config.allowed_role_ids),
             )
             await interaction.response.send_message(
                 "У вас нет прав для использования этой команды.",
@@ -979,9 +1029,10 @@ class UpdateLoggerBot(discord.Client):
             if changes
             else "ℹ️ Текущие настройки автопубликации новостей:"
         )
+        channels_formatted = ", ".join(f"<#{cid}>" for cid in self.config.news_channel_ids)
         channel_line = (
-            f"Канал новостей: <#{self.config.news_channel_id}> (проверка каждые {self.config.news_poll_interval_seconds} сек.)"
-            if self.config.news_channel_id is not None
+            f"Каналы новостей: {channels_formatted} (проверка каждые {self.config.news_poll_interval_seconds} сек.)"
+            if self.config.news_channel_ids
             else "⚠️ `NEWS_CHANNEL_ID` не задан в `.env` — автопостинг отключён."
         )
         state_line = f"Автопостинг: **{'включён' if news_settings.enabled else 'на паузе'}**"
@@ -1001,9 +1052,16 @@ class UpdateLoggerBot(discord.Client):
             [header, channel_line, state_line, statuses_line, greeting_line, image_line]
         )
 
+        sample_title = resolve_title(None, datetime.now(self.config.timezone))
         preview_embed = discord.Embed(
-            title=resolve_title(None, datetime.now(self.config.timezone)),
-            description="🆕 Пример строки обновления (так будет выглядеть пост с текущим баннером)",
+            description=(
+                f"# {sample_title}\n\n"
+                "## 🆕 New\n"
+                "### • Drop chances are now shown for every filament\n"
+                "### • Added new rare prints\n\n"
+                "## 🐛 Bug Fixes\n"
+                "### • Fixed crash on spawn"
+            ),
             color=EMBED_COLOR,
         )
 

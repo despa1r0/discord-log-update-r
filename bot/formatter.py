@@ -7,13 +7,13 @@ import discord
 
 from .models import NotionTask, UpdateBatch, UpdateLine
 
-# Group order and emoji mapping per specification
-TYPE_ORDER_AND_EMOJI: dict[str, tuple[int, str]] = {
-    "Фича": (0, "🆕"),
-    "Баланс": (1, "⚖️"),
-    "Баг": (2, "🐛"),
+# Group order, emoji, and section title per specification
+TYPE_ORDER_AND_META: dict[str, tuple[int, str, str]] = {
+    "Фича": (0, "🆕", "New"),
+    "Баланс": (1, "⚖️", "Balance"),
+    "Баг": (2, "🐛", "Bug Fixes"),
 }
-DEFAULT_GROUP: tuple[int, str] = (3, "✨")
+DEFAULT_GROUP: tuple[int, str, str] = (3, "✨", "Other")
 
 # Discord embed limits
 MAX_EMBED_TITLE = 256
@@ -55,14 +55,24 @@ def clean_player_note(raw: str) -> str:
     return text
 
 
-def _group_and_emoji(task_type: str | None) -> tuple[int, str]:
+def _split_note_items(raw: str) -> list[str]:
+    """Split multi-line player notes into clean individual bullet items."""
+    items: list[str] = []
+    for raw_line in raw.replace("\r\n", "\n").split("\n"):
+        cleaned = clean_player_note(raw_line.lstrip("•-*–— \t"))
+        if cleaned:
+            items.append(cleaned)
+    return items
+
+
+def _group_meta(task_type: str | None) -> tuple[int, str, str]:
     if task_type is None:
         return DEFAULT_GROUP
-    return TYPE_ORDER_AND_EMOJI.get(task_type.strip(), DEFAULT_GROUP)
+    return TYPE_ORDER_AND_META.get(task_type.strip(), DEFAULT_GROUP)
 
 
 def _task_sort_key(task: NotionTask) -> tuple[int, int, int, str, str]:
-    group_rank, _ = _group_and_emoji(task.task_type)
+    group_rank, _, _ = _group_meta(task.task_type)
     has_no_number = 0 if task.id_number is not None else 1
     number_val = task.id_number if task.id_number is not None else 0
     return (group_rank, has_no_number, number_val, task.display_id, task.page_id)
@@ -72,31 +82,38 @@ def build_update_batch(title: str, tasks: Sequence[NotionTask]) -> UpdateBatch:
     """Group, sort, clean, and deduplicate Notion tasks into an UpdateBatch."""
     sorted_tasks = sorted(tasks, key=_task_sort_key)
 
-    grouped_tasks_by_line: dict[str, tuple[str, str, list[NotionTask]]] = {}
+    # Key: (emoji, group_label, cleaned_text) -> list of underlying tasks
+    grouped_tasks_by_item: dict[tuple[str, str, str], list[NotionTask]] = {}
     included_tasks: list[NotionTask] = []
+    included_page_ids: set[str] = set()
 
     for task in sorted_tasks:
-        cleaned_text = clean_player_note(task.player_note)
-        if not cleaned_text:
+        items = _split_note_items(task.player_note)
+        if not items:
             continue
 
-        _, emoji = _group_and_emoji(task.task_type)
-        formatted_line = f"{emoji} {cleaned_text}"
+        _, emoji, group_label = _group_meta(task.task_type)
+        if task.page_id not in included_page_ids:
+            included_page_ids.add(task.page_id)
+            included_tasks.append(task)
 
-        included_tasks.append(task)
-        if formatted_line in grouped_tasks_by_line:
-            grouped_tasks_by_line[formatted_line][2].append(task)
-        else:
-            grouped_tasks_by_line[formatted_line] = (emoji, cleaned_text, [task])
+        for cleaned_text in items:
+            key = (emoji, group_label, cleaned_text)
+            if key in grouped_tasks_by_item:
+                if task not in grouped_tasks_by_item[key]:
+                    grouped_tasks_by_item[key].append(task)
+            else:
+                grouped_tasks_by_item[key] = [task]
 
     lines = tuple(
         UpdateLine(
             emoji=emoji,
-            text=text,
-            formatted=formatted_line,
+            group_label=group_label,
+            text=cleaned_text,
+            formatted=f"### • {cleaned_text}",
             tasks=tuple(line_tasks),
         )
-        for formatted_line, (emoji, text, line_tasks) in grouped_tasks_by_line.items()
+        for (emoji, group_label, cleaned_text), line_tasks in grouped_tasks_by_item.items()
     )
 
     return UpdateBatch(
@@ -106,29 +123,73 @@ def build_update_batch(title: str, tasks: Sequence[NotionTask]) -> UpdateBatch:
     )
 
 
-def _chunk_lines(lines: Sequence[str], max_chunk_chars: int = MAX_EMBED_DESCRIPTION) -> list[str]:
-    """Pack changelog lines into description chunks not exceeding max_chunk_chars."""
+def _render_markdown_blocks(batch: UpdateBatch) -> list[str]:
+    """Render title, section headers (##), and enlarged bullet items (### •) as ordered blocks."""
+    sections: list[tuple[str, list[str]]] = []
+    current_header: str | None = None
+    current_items: list[str] = []
+
+    for line in batch.lines:
+        header = f"## {line.emoji} {line.group_label}"
+        if header != current_header:
+            if current_header is not None:
+                sections.append((current_header, current_items))
+            current_header = header
+            current_items = [line.formatted]
+        else:
+            current_items.append(line.formatted)
+
+    if current_header is not None:
+        sections.append((current_header, current_items))
+
+    blocks: list[str] = [f"# {batch.title}"]
+    for header, items in sections:
+        # Keep the section header paired with its first item so a heading is never orphaned
+        first_pair = f"{header}\n{items[0]}"
+        blocks.append("")  # Visual blank line before each section
+        blocks.append(first_pair)
+        blocks.extend(items[1:])
+
+    return blocks
+
+
+def _chunk_blocks(blocks: Sequence[str], max_chunk_chars: int = MAX_EMBED_DESCRIPTION) -> list[str]:
+    """Pack rendered markdown blocks into embed descriptions <= max_chunk_chars."""
     chunks: list[str] = []
-    current_lines: list[str] = []
+    current: list[str] = []
     current_len = 0
 
-    for line in lines:
-        if len(line) > max_chunk_chars:
+    for block in blocks:
+        if len(block) > max_chunk_chars:
             raise EmbedLimitError(
                 f"Одна из строк превышает лимит Discord в {max_chunk_chars} символов."
             )
 
-        separator_len = 1 if current_lines else 0
-        if current_lines and current_len + separator_len + len(line) > max_chunk_chars:
-            chunks.append("\n".join(current_lines))
-            current_lines = [line]
-            current_len = len(line)
-        else:
-            current_lines.append(line)
-            current_len += separator_len + len(line)
+        # Avoid leading empty separator lines at the start of a new embed
+        if block == "" and not current:
+            continue
 
-    if current_lines:
-        chunks.append("\n".join(current_lines))
+        separator_len = 1 if current else 0
+        if current and current_len + separator_len + len(block) > max_chunk_chars:
+            # Drop trailing blank line before flushing chunk
+            while current and current[-1] == "":
+                current.pop()
+            if current:
+                chunks.append("\n".join(current))
+            if block == "":
+                current = []
+                current_len = 0
+            else:
+                current = [block]
+                current_len = len(block)
+        else:
+            current.append(block)
+            current_len += separator_len + len(block)
+
+    while current and current[-1] == "":
+        current.pop()
+    if current:
+        chunks.append("\n".join(current))
 
     return chunks
 
@@ -142,7 +203,6 @@ def _build_preview_footer(task_ids: Sequence[str], max_len: int) -> str | None:
     if len(full_text) <= max_len:
         return full_text
 
-    # Truncate gracefully if there are many IDs or tight total embed budget
     if len(prefix) + 5 > max_len:
         return f"Задачи: {len(task_ids)}"[:max_len]
 
@@ -170,7 +230,7 @@ def build_embeds(
     include_preview_footer: bool,
     image_url: str | None = None,
 ) -> list[discord.Embed]:
-    """Build 1..10 Discord embeds for either preview or public announcement."""
+    """Build 1..10 Discord embeds with large Markdown headings and grouped subsections."""
     if not batch.lines:
         raise ValueError("Cannot build embeds for an empty UpdateBatch")
 
@@ -179,28 +239,24 @@ def build_embeds(
             f"Заголовок слишком длинный ({len(batch.title)} симв., максимум {MAX_EMBED_TITLE})."
         )
 
-    chunks = _chunk_lines([line.formatted for line in batch.lines], MAX_EMBED_DESCRIPTION)
+    blocks = _render_markdown_blocks(batch)
+    chunks = _chunk_blocks(blocks, MAX_EMBED_DESCRIPTION)
     if len(chunks) > MAX_EMBEDS_PER_MESSAGE:
         raise EmbedLimitError(
             f"Апдейт-лог не помещается в одно сообщение Discord "
             f"(требуется {len(chunks)} embed, максимум {MAX_EMBEDS_PER_MESSAGE})."
         )
 
-    base_total_chars = len(batch.title) + sum(len(chunk) for chunk in chunks)
+    base_total_chars = sum(len(chunk) for chunk in chunks)
     if base_total_chars > MAX_TOTAL_EMBED_CHARS:
         raise EmbedLimitError(
             f"Суммарный размер апдейт-лога ({base_total_chars} симв.) превышает "
             f"лимит Discord для одного сообщения ({MAX_TOTAL_EMBED_CHARS} симв.)."
         )
 
-    embeds: list[discord.Embed] = []
-    for idx, description in enumerate(chunks):
-        embed = discord.Embed(
-            title=batch.title if idx == 0 else None,
-            description=description,
-            color=EMBED_COLOR,
-        )
-        embeds.append(embed)
+    embeds: list[discord.Embed] = [
+        discord.Embed(description=description, color=EMBED_COLOR) for description in chunks
+    ]
 
     if image_url:
         embeds[-1].set_image(url=image_url)

@@ -19,20 +19,23 @@ from bot.settings import SettingsStore
 def _make_config(
     tmp_path: Path | None = None,
     *,
-    news_channel_id: int | None = None,
+    guild_ids: tuple[int, ...] = (100,),
+    update_channel_ids: tuple[int, ...] = (200,),
+    allowed_role_ids: tuple[int, ...] = (300,),
+    news_channel_ids: tuple[int, ...] = (),
 ) -> Config:
     settings_path = (tmp_path / "settings.json") if tmp_path else Path("data/test_settings.json")
     return Config(
         discord_token="test-token",
-        guild_id=100,
-        update_channel_id=200,
-        allowed_role_id=300,
+        guild_ids=guild_ids,
+        update_channel_ids=update_channel_ids,
+        allowed_role_ids=allowed_role_ids,
         notion_token="notion-token",
         notion_data_source_id="ds-123",
         timezone_name="Europe/Warsaw",
         timezone=ZoneInfo("Europe/Warsaw"),
         settings_path=settings_path,
-        news_channel_id=news_channel_id,
+        news_channel_ids=news_channel_ids,
     )
 
 
@@ -44,9 +47,10 @@ def _make_member(user_id: int, role_ids: list[int]) -> discord.Member:
     return member
 
 
-def _make_interaction(member: discord.Member) -> MagicMock:
+def _make_interaction(member: discord.Member, *, guild_id: int = 100) -> MagicMock:
     interaction = MagicMock(spec=discord.Interaction)
     interaction.user = member
+    interaction.guild_id = guild_id
     interaction.response = MagicMock()
     interaction.response.is_done.return_value = False
     interaction.response.send_message = AsyncMock()
@@ -308,22 +312,32 @@ def test_poll_and_publish_news_posts_greeting_banner_crossposts_and_marks_notion
         notion.fetch_pending_tasks = AsyncMock(return_value=tasks)
         notion.mark_tasks_released = AsyncMock(return_value=[])
 
-        cfg = _make_config(tmp_path, news_channel_id=500)
+        cfg = _make_config(tmp_path, news_channel_ids=(500, 501))
         settings = SettingsStore(cfg.settings_path)
         settings.set_news_greeting("Привет, @everyone! Новое обновление:")
         settings.save_news_image(b"\x89PNG\r\n\x1a\nbanner", ".png")
 
         bot = UpdateLoggerBot(cfg, notion, settings=settings)
 
-        sent_message = MagicMock()
-        sent_message.id = 888
-        sent_message.publish = AsyncMock()
+        sent_message_1 = MagicMock()
+        sent_message_1.id = 888
+        sent_message_1.publish = AsyncMock()
+        sent_message_2 = MagicMock()
+        sent_message_2.id = 889
+        sent_message_2.publish = AsyncMock()
 
-        news_channel = MagicMock(spec=discord.TextChannel)
-        news_channel.id = 500
-        news_channel.is_news.return_value = True
-        news_channel.send = AsyncMock(return_value=sent_message)
-        bot.get_channel = MagicMock(return_value=news_channel)
+        news_channel_1 = MagicMock(spec=discord.TextChannel)
+        news_channel_1.id = 500
+        news_channel_1.is_news.return_value = True
+        news_channel_1.send = AsyncMock(return_value=sent_message_1)
+
+        news_channel_2 = MagicMock(spec=discord.TextChannel)
+        news_channel_2.id = 501
+        news_channel_2.is_news.return_value = False
+        news_channel_2.send = AsyncMock(return_value=sent_message_2)
+
+        channels = {500: news_channel_1, 501: news_channel_2}
+        bot.get_channel = MagicMock(side_effect=lambda cid: channels.get(cid))
 
         published = await bot.poll_and_publish_news_once()
 
@@ -331,8 +345,9 @@ def test_poll_and_publish_news_posts_greeting_banner_crossposts_and_marks_notion
         notion.fetch_pending_tasks.assert_awaited_once_with(
             allowed_statuses=("На проверке", "Готово")
         )
-        news_channel.send.assert_awaited_once()
-        send_kwargs = news_channel.send.call_args.kwargs
+        news_channel_1.send.assert_awaited_once()
+        news_channel_2.send.assert_awaited_once()
+        send_kwargs = news_channel_1.send.call_args.kwargs
         assert send_kwargs["content"] == "Привет, @everyone! Новое обновление:"
         assert isinstance(send_kwargs["file"], discord.File)
         assert send_kwargs["file"].filename == "news_image.png"
@@ -340,7 +355,8 @@ def test_poll_and_publish_news_posts_greeting_banner_crossposts_and_marks_notion
         assert send_kwargs["embeds"][0].footer.text is None
         assert send_kwargs["allowed_mentions"].everyone is True
 
-        sent_message.publish.assert_awaited_once()
+        sent_message_1.publish.assert_awaited_once()
+        sent_message_2.publish.assert_not_awaited()
         notion.mark_tasks_released.assert_awaited_once()
 
     asyncio.run(_run())
@@ -355,7 +371,7 @@ def test_poll_and_publish_skips_failed_release_pages_on_next_cycle(tmp_path: Pat
             return_value=[(task, NotionAPIError("fail", status_code=500))]
         )
 
-        cfg = _make_config(tmp_path, news_channel_id=500)
+        cfg = _make_config(tmp_path, news_channel_ids=(500,))
         bot = UpdateLoggerBot(cfg, notion, settings=SettingsStore(cfg.settings_path))
 
         sent_message = MagicMock()
@@ -381,7 +397,7 @@ def test_poll_and_publish_respects_disabled_flag(tmp_path: Path) -> None:
     async def _run() -> None:
         notion = MagicMock()
         notion.fetch_pending_tasks = AsyncMock()
-        cfg = _make_config(tmp_path, news_channel_id=500)
+        cfg = _make_config(tmp_path, news_channel_ids=(500,))
         settings = SettingsStore(cfg.settings_path)
         settings.set_news_enabled(False)
         bot = UpdateLoggerBot(cfg, notion, settings=settings)
@@ -395,7 +411,7 @@ def test_poll_and_publish_respects_disabled_flag(tmp_path: Path) -> None:
 def test_news_config_command_saves_greeting_image_and_enabled(tmp_path: Path) -> None:
     async def _run() -> None:
         notion = MagicMock()
-        cfg = _make_config(tmp_path, news_channel_id=500)
+        cfg = _make_config(tmp_path, news_channel_ids=(500,))
         settings = SettingsStore(cfg.settings_path)
         bot = UpdateLoggerBot(cfg, notion, settings=settings)
 

@@ -59,12 +59,12 @@ def test_clean_player_note() -> None:
     assert clean_player_note("   ") == ""
 
 
-def test_grouping_sorting_and_deduplication() -> None:
+def test_grouping_sorting_multiline_and_deduplication() -> None:
     tasks = [
         _task(20, "Updated community guidelines.", "Правила Roblox"),
         _task(10, "Fixed lag on spawn.", "Баг"),
         _task(2, "Fixed lag on spawn", "Баг"),  # Duplicate of PYA-10 after cleaning
-        _task(15, "New filament rarities added.", "Фича"),
+        _task(15, "- New filament rarities added.\n- Bonus print slot.", "Фича"),
         _task(3, "Drop chances are now shown for every filament.", "Фича"),
         _task(8, "Adjusted printer speed.", "Баланс"),
         _task(1, "Added FAQ hints.", "Вопрос"),
@@ -74,14 +74,15 @@ def test_grouping_sorting_and_deduplication() -> None:
 
     batch = build_update_batch("Update 14.12", tasks)
 
-    assert [line.formatted for line in batch.lines] == [
-        "🆕 Drop chances are now shown for every filament",
-        "🆕 New filament rarities added",
-        "⚖️ Adjusted printer speed",
-        "🐛 Fixed lag on spawn",
-        "✨ Added FAQ hints",
-        "✨ General polish",
-        "✨ Updated community guidelines",
+    assert [(line.emoji, line.group_label, line.formatted) for line in batch.lines] == [
+        ("🆕", "New", "### • Drop chances are now shown for every filament"),
+        ("🆕", "New", "### • New filament rarities added"),
+        ("🆕", "New", "### • Bonus print slot"),
+        ("⚖️", "Balance", "### • Adjusted printer speed"),
+        ("🐛", "Bug Fixes", "### • Fixed lag on spawn"),
+        ("✨", "Other", "### • Added FAQ hints"),
+        ("✨", "Other", "### • General polish"),
+        ("✨", "Other", "### • Updated community guidelines"),
     ]
     # Duplicate bug tasks PYA-2 and PYA-10 must both be tracked for Notion release marking
     assert batch.task_ids == [
@@ -98,7 +99,7 @@ def test_grouping_sorting_and_deduplication() -> None:
     assert [t.display_id for t in bug_line.tasks] == ["PYA-2", "PYA-10"]
 
 
-def test_build_embeds_preview_vs_public() -> None:
+def test_build_embeds_preview_vs_public_with_large_markdown_headings() -> None:
     tasks = [
         _task(3, "Drop chances are now shown for every filament.", "Фича"),
         _task(7, "Fixed printer crash.", "Баг"),
@@ -107,29 +108,34 @@ def test_build_embeds_preview_vs_public() -> None:
 
     preview = build_embeds(batch, include_preview_footer=True)
     assert len(preview) == 1
-    assert preview[0].title == "Update 14.12"
+    assert preview[0].description == (
+        "# Update 14.12\n\n"
+        "## 🆕 New\n"
+        "### • Drop chances are now shown for every filament\n\n"
+        "## 🐛 Bug Fixes\n"
+        "### • Fixed printer crash"
+    )
     assert preview[0].footer.text == "Задачи (2): PYA-3, PYA-7"
 
     public = build_embeds(batch, include_preview_footer=False, image_url="attachment://news_image.png")
     assert len(public) == 1
-    assert public[0].title == "Update 14.12"
     assert public[0].footer.text is None
     assert public[0].image.url == "attachment://news_image.png"
     assert "PYA-" not in (public[0].description or "")
 
 
 def test_build_embeds_splits_over_4096_chars() -> None:
-    # 25 unique lines of ~200 chars each = ~5025 chars total -> 2 embeds (<= 6000 total)
+    # 24 unique lines of ~205 chars each -> splits cleanly into 2 embeds (<= 6000 total)
     tasks = [
         _task(i, f"Feature number {i:02d}: " + ("x" * 180), "Фича")
-        for i in range(1, 26)
+        for i in range(1, 25)
     ]
     batch = build_update_batch("Update 14.12", tasks)
 
     public_embeds = build_embeds(batch, include_preview_footer=False)
     assert len(public_embeds) == 2
-    assert public_embeds[0].title == "Update 14.12"
-    assert public_embeds[1].title is None
+    assert public_embeds[0].description is not None
+    assert public_embeds[0].description.startswith("# Update 14.12\n\n## 🆕 New\n")
     for embed in public_embeds:
         assert embed.description is not None
         assert len(embed.description) <= MAX_EMBED_DESCRIPTION

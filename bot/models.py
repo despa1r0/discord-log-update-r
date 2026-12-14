@@ -17,9 +17,10 @@ class NotionTask:
 
 @dataclass(frozen=True, slots=True)
 class UpdateLine:
-    """A formatted changelog line, linked to all underlying Notion tasks."""
+    """A formatted changelog item, linked to all underlying Notion tasks."""
 
     emoji: str
+    group_label: str
     text: str
     formatted: str
     tasks: tuple[NotionTask, ...]

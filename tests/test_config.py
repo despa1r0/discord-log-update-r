@@ -74,3 +74,17 @@ def test_load_config_optional_news_channel_and_interval(monkeypatch: pytest.Monk
     monkeypatch.setenv("NEWS_POLL_INTERVAL_SECONDS", "5")
     with pytest.raises(ConfigError, match="NEWS_POLL_INTERVAL_SECONDS"):
         load_config(dotenv_path=None)
+
+
+def test_load_config_multiple_servers_channels_and_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_valid_env(monkeypatch)
+    monkeypatch.setenv("GUILD_ID", "111, 222, 111")
+    monkeypatch.setenv("UPDATE_CHANNEL_ID", "333,444")
+    monkeypatch.setenv("NEWS_CHANNEL_ID", "555, 666")
+    monkeypatch.setenv("ALLOWED_ROLE_ID", "777, 888")
+
+    cfg = load_config(dotenv_path=None)
+    assert cfg.guild_ids == (111, 222)
+    assert cfg.update_channel_ids == (333, 444)
+    assert cfg.news_channel_ids == (555, 666)
+    assert cfg.allowed_role_ids == (777, 888)
