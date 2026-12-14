@@ -164,7 +164,12 @@ def _build_preview_footer(task_ids: Sequence[str], max_len: int) -> str | None:
     return prefix + ", ".join(shown)
 
 
-def build_embeds(batch: UpdateBatch, *, include_preview_footer: bool) -> list[discord.Embed]:
+def build_embeds(
+    batch: UpdateBatch,
+    *,
+    include_preview_footer: bool,
+    image_url: str | None = None,
+) -> list[discord.Embed]:
     """Build 1..10 Discord embeds for either preview or public announcement."""
     if not batch.lines:
         raise ValueError("Cannot build embeds for an empty UpdateBatch")
@@ -196,6 +201,9 @@ def build_embeds(batch: UpdateBatch, *, include_preview_footer: bool) -> list[di
             color=EMBED_COLOR,
         )
         embeds.append(embed)
+
+    if image_url:
+        embeds[-1].set_image(url=image_url)
 
     if include_preview_footer:
         remaining_budget = min(MAX_EMBED_FOOTER, MAX_TOTAL_EMBED_CHARS - base_total_chars)

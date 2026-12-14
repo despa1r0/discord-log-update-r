@@ -13,6 +13,8 @@ def _set_valid_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NOTION_TOKEN", "secret_notion_test_token")
     monkeypatch.setenv("NOTION_DATA_SOURCE_ID", "00000000-0000-0000-0000-000000000000")
     monkeypatch.delenv("TIMEZONE", raising=False)
+    monkeypatch.delenv("NEWS_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("NEWS_POLL_INTERVAL_SECONDS", raising=False)
 
 
 def test_load_config_defaults_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -54,4 +56,21 @@ def test_load_config_invalid_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
     _set_valid_env(monkeypatch)
     monkeypatch.setenv("TIMEZONE", "Mars/Olympus_Mons")
     with pytest.raises(ConfigError, match="TIMEZONE"):
+        load_config(dotenv_path=None)
+
+
+def test_load_config_optional_news_channel_and_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_valid_env(monkeypatch)
+    cfg_default = load_config(dotenv_path=None)
+    assert cfg_default.news_channel_id is None
+    assert cfg_default.news_poll_interval_seconds == 60
+
+    monkeypatch.setenv("NEWS_CHANNEL_ID", "444555666777888999")
+    monkeypatch.setenv("NEWS_POLL_INTERVAL_SECONDS", "30")
+    cfg = load_config(dotenv_path=None)
+    assert cfg.news_channel_id == 444555666777888999
+    assert cfg.news_poll_interval_seconds == 30
+
+    monkeypatch.setenv("NEWS_POLL_INTERVAL_SECONDS", "5")
+    with pytest.raises(ConfigError, match="NEWS_POLL_INTERVAL_SECONDS"):
         load_config(dotenv_path=None)

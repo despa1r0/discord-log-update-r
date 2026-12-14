@@ -6,6 +6,7 @@ import sys
 from .config import ConfigError, load_config
 from .discord_bot import UpdateLoggerBot
 from .notion import NotionClient
+from .settings import SettingsStore
 
 
 def configure_logging() -> None:
@@ -39,11 +40,12 @@ def main() -> None:
         sys.exit(1)
 
     logger.info("Starting PRINT YOUR ANIMAL update log bot...")
+    settings = SettingsStore(config.settings_path)
     notion = NotionClient(
         token=config.notion_token,
         data_source_id=config.notion_data_source_id,
     )
-    bot = UpdateLoggerBot(config=config, notion=notion)
+    bot = UpdateLoggerBot(config=config, notion=notion, settings=settings)
     bot.run(config.discord_token, log_handler=None)
 
 

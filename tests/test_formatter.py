@@ -110,10 +110,11 @@ def test_build_embeds_preview_vs_public() -> None:
     assert preview[0].title == "Update 14.12"
     assert preview[0].footer.text == "Задачи (2): PYA-3, PYA-7"
 
-    public = build_embeds(batch, include_preview_footer=False)
+    public = build_embeds(batch, include_preview_footer=False, image_url="attachment://news_image.png")
     assert len(public) == 1
     assert public[0].title == "Update 14.12"
     assert public[0].footer.text is None
+    assert public[0].image.url == "attachment://news_image.png"
     assert "PYA-" not in (public[0].description or "")
 
 

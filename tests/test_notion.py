@@ -134,7 +134,7 @@ def test_fetch_pending_tasks_pagination_and_filter() -> None:
 
     async def _run() -> None:
         client = _make_client(handler)
-        tasks = await client.fetch_pending_tasks()
+        tasks = await client.fetch_pending_tasks(allowed_statuses=("На проверке", "Готово"))
 
         assert len(calls) == 2
         assert calls[0][0] == "POST"
@@ -142,7 +142,12 @@ def test_fetch_pending_tasks_pagination_and_filter() -> None:
         assert calls[0][3] == NOTION_API_VERSION
         assert calls[0][2]["filter"] == {
             "and": [
-                {"property": PROP_STATUS, "status": {"equals": STATUS_DONE}},
+                {
+                    "or": [
+                        {"property": PROP_STATUS, "status": {"equals": "На проверке"}},
+                        {"property": PROP_STATUS, "status": {"equals": STATUS_DONE}},
+                    ]
+                },
                 {"property": PROP_PLAYER_NOTE, "rich_text": {"is_not_empty": True}},
                 {"property": PROP_RELEASE, "rich_text": {"is_empty": True}},
             ]
@@ -154,6 +159,63 @@ def test_fetch_pending_tasks_pagination_and_filter() -> None:
         assert tasks[0].player_note == "Drop chances shown."
         assert tasks[1].display_id == "PYA-3"
         assert tasks[1].task_type == "Баг"
+
+    asyncio.run(_run())
+
+
+def test_fetch_pending_tasks_single_status_filter() -> None:
+    captured_body: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_body.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"results": [], "has_more": False, "next_cursor": None})
+
+    async def _run() -> None:
+        client = _make_client(handler)
+        await client.fetch_pending_tasks(allowed_statuses=("Готово",))
+        assert captured_body[0]["filter"] == {
+            "and": [
+                {"property": PROP_STATUS, "status": {"equals": "Готово"}},
+                {"property": PROP_PLAYER_NOTE, "rich_text": {"is_not_empty": True}},
+                {"property": PROP_RELEASE, "rich_text": {"is_empty": True}},
+            ]
+        }
+
+    asyncio.run(_run())
+
+
+def test_fetch_available_statuses_reads_schema() -> None:
+    captured_requests: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(
+            (request.method, request.url.path, request.headers.get("Notion-Version"))
+        )
+        return httpx.Response(
+            200,
+            json={
+                "object": "data_source",
+                "id": "ds-123",
+                "properties": {
+                    PROP_STATUS: {
+                        "type": "status",
+                        "status": {
+                            "options": [
+                                {"id": "1", "name": "В работе"},
+                                {"id": "2", "name": "На проверке"},
+                                {"id": "3", "name": "Готово"},
+                            ]
+                        },
+                    }
+                },
+            },
+        )
+
+    async def _run() -> None:
+        client = _make_client(handler)
+        options = await client.fetch_available_statuses()
+        assert captured_requests == [("GET", "/v1/data_sources/ds-123", NOTION_API_VERSION)]
+        assert options == ["В работе", "На проверке", "Готово"]
 
     asyncio.run(_run())
 

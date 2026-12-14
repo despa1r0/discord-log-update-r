@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
@@ -8,13 +9,19 @@ from zoneinfo import ZoneInfo
 import discord
 
 from bot.config import Config
-from bot.discord_bot import EMPTY_TASKS_MESSAGE, PreviewView, UpdateLoggerBot
+from bot.discord_bot import PreviewView, StatusSelectView, UpdateLoggerBot
 from bot.formatter import build_update_batch
 from bot.models import NotionTask
 from bot.notion import NotionAPIError
+from bot.settings import SettingsStore
 
 
-def _make_config() -> Config:
+def _make_config(
+    tmp_path: Path | None = None,
+    *,
+    news_channel_id: int | None = None,
+) -> Config:
+    settings_path = (tmp_path / "settings.json") if tmp_path else Path("data/test_settings.json")
     return Config(
         discord_token="test-token",
         guild_id=100,
@@ -24,6 +31,8 @@ def _make_config() -> Config:
         notion_data_source_id="ds-123",
         timezone_name="Europe/Warsaw",
         timezone=ZoneInfo("Europe/Warsaw"),
+        settings_path=settings_path,
+        news_channel_id=news_channel_id,
     )
 
 
@@ -65,17 +74,88 @@ def test_update_command_denies_user_without_role() -> None:
     asyncio.run(_run())
 
 
-def test_update_command_empty_tasks_message() -> None:
+def test_update_command_empty_tasks_message(tmp_path: Path) -> None:
     async def _run() -> None:
         notion = MagicMock()
         notion.fetch_pending_tasks = AsyncMock(return_value=[])
-        bot = UpdateLoggerBot(_make_config(), notion)
+        cfg = _make_config(tmp_path)
+        settings = SettingsStore(cfg.settings_path)
+        bot = UpdateLoggerBot(cfg, notion, settings=settings)
 
         interaction = _make_interaction(_make_member(1, [300]))
         await bot.handle_update_command(interaction, None)
 
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        interaction.followup.send.assert_awaited_once_with(EMPTY_TASKS_MESSAGE, ephemeral=True)
+        notion.fetch_pending_tasks.assert_awaited_once_with(
+            allowed_statuses=("На проверке", "Готово")
+        )
+        interaction.followup.send.assert_awaited_once()
+        sent_text = interaction.followup.send.call_args.args[0]
+        assert "Нечего публиковать" in sent_text
+        assert "На проверке" in sent_text
+        assert "Готово" in sent_text
+        assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
+
+    asyncio.run(_run())
+
+
+def test_statuses_command_denies_user_without_role(tmp_path: Path) -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        cfg = _make_config(tmp_path)
+        bot = UpdateLoggerBot(cfg, notion, settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(1, [999]))
+        await bot.handle_statuses_command(interaction, "Готово")
+
+        interaction.response.send_message.assert_awaited_once()
+        assert interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+        assert bot.settings.get_statuses() == ("На проверке", "Готово")
+
+    asyncio.run(_run())
+
+
+def test_statuses_command_manual_update_and_unknown_warning(tmp_path: Path) -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        notion.fetch_available_statuses = AsyncMock(return_value=["В работе", "Проверка", "Готово"])
+        cfg = _make_config(tmp_path)
+        bot = UpdateLoggerBot(cfg, notion, settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(1, [300]))
+        await bot.handle_statuses_command(interaction, "На проверке, Готово")
+
+        assert bot.settings.get_statuses() == ("На проверке", "Готово")
+        sent_text = interaction.followup.send.call_args.args[0]
+        assert "На проверке" in sent_text
+        assert "Проверка" in sent_text  # Suggests real Notion status name
+
+    asyncio.run(_run())
+
+
+def test_statuses_command_interactive_select_saves_selection(tmp_path: Path) -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        notion.fetch_available_statuses = AsyncMock(return_value=["В работе", "На проверке", "Готово"])
+        cfg = _make_config(tmp_path)
+        settings = SettingsStore(cfg.settings_path)
+        bot = UpdateLoggerBot(cfg, notion, settings=settings)
+
+        interaction = _make_interaction(_make_member(42, [300]))
+        await bot.handle_statuses_command(interaction, None)
+
+        view = interaction.followup.send.call_args.kwargs["view"]
+        assert isinstance(view, StatusSelectView)
+        assert [opt.label for opt in view.select.options] == ["В работе", "На проверке", "Готово"]
+        assert [opt.label for opt in view.select.options if opt.default] == ["На проверке", "Готово"]
+
+        # Simulate user selecting only "Готово"
+        select_interaction = _make_interaction(_make_member(42, [300]))
+        view.select._values = ["Готово"]
+        await view.select.callback(select_interaction)
+
+        assert settings.get_statuses() == ("Готово",)
+        select_interaction.response.edit_message.assert_awaited_once()
 
     asyncio.run(_run())
 
@@ -212,5 +292,132 @@ def test_preview_timeout_disables_buttons_and_does_not_update_notion() -> None:
         notion.mark_tasks_released.assert_not_awaited()
         preview_msg.edit.assert_awaited_once()
         assert all(child.disabled for child in view.children if isinstance(child, discord.ui.Button))
+
+    asyncio.run(_run())
+
+
+def test_poll_and_publish_news_posts_greeting_banner_crossposts_and_marks_notion(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        tasks = [
+            NotionTask("p-1", "PYA-1", 1, "T1", "Фича", "New animal filament."),
+            NotionTask("p-2", "PYA-2", 2, "T2", "Баг", "Fixed shop crash."),
+        ]
+        notion = MagicMock()
+        notion.fetch_pending_tasks = AsyncMock(return_value=tasks)
+        notion.mark_tasks_released = AsyncMock(return_value=[])
+
+        cfg = _make_config(tmp_path, news_channel_id=500)
+        settings = SettingsStore(cfg.settings_path)
+        settings.set_news_greeting("Привет, @everyone! Новое обновление:")
+        settings.save_news_image(b"\x89PNG\r\n\x1a\nbanner", ".png")
+
+        bot = UpdateLoggerBot(cfg, notion, settings=settings)
+
+        sent_message = MagicMock()
+        sent_message.id = 888
+        sent_message.publish = AsyncMock()
+
+        news_channel = MagicMock(spec=discord.TextChannel)
+        news_channel.id = 500
+        news_channel.is_news.return_value = True
+        news_channel.send = AsyncMock(return_value=sent_message)
+        bot.get_channel = MagicMock(return_value=news_channel)
+
+        published = await bot.poll_and_publish_news_once()
+
+        assert published is True
+        notion.fetch_pending_tasks.assert_awaited_once_with(
+            allowed_statuses=("На проверке", "Готово")
+        )
+        news_channel.send.assert_awaited_once()
+        send_kwargs = news_channel.send.call_args.kwargs
+        assert send_kwargs["content"] == "Привет, @everyone! Новое обновление:"
+        assert isinstance(send_kwargs["file"], discord.File)
+        assert send_kwargs["file"].filename == "news_image.png"
+        assert send_kwargs["embeds"][0].image.url == "attachment://news_image.png"
+        assert send_kwargs["embeds"][0].footer.text is None
+        assert send_kwargs["allowed_mentions"].everyone is True
+
+        sent_message.publish.assert_awaited_once()
+        notion.mark_tasks_released.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_poll_and_publish_skips_failed_release_pages_on_next_cycle(tmp_path: Path) -> None:
+    async def _run() -> None:
+        task = NotionTask("p-stuck", "PYA-9", 9, "T9", "Фича", "New printer.")
+        notion = MagicMock()
+        notion.fetch_pending_tasks = AsyncMock(return_value=[task])
+        notion.mark_tasks_released = AsyncMock(
+            return_value=[(task, NotionAPIError("fail", status_code=500))]
+        )
+
+        cfg = _make_config(tmp_path, news_channel_id=500)
+        bot = UpdateLoggerBot(cfg, notion, settings=SettingsStore(cfg.settings_path))
+
+        sent_message = MagicMock()
+        sent_message.id = 900
+        news_channel = MagicMock(spec=discord.TextChannel)
+        news_channel.id = 500
+        news_channel.is_news.return_value = False
+        news_channel.send = AsyncMock(return_value=sent_message)
+        bot.get_channel = MagicMock(return_value=news_channel)
+
+        # First poll publishes and records p-stuck as failed-to-mark
+        assert await bot.poll_and_publish_news_once() is True
+        assert news_channel.send.await_count == 1
+
+        # Second poll must NOT re-post the same page
+        assert await bot.poll_and_publish_news_once() is False
+        assert news_channel.send.await_count == 1
+
+    asyncio.run(_run())
+
+
+def test_poll_and_publish_respects_disabled_flag(tmp_path: Path) -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        notion.fetch_pending_tasks = AsyncMock()
+        cfg = _make_config(tmp_path, news_channel_id=500)
+        settings = SettingsStore(cfg.settings_path)
+        settings.set_news_enabled(False)
+        bot = UpdateLoggerBot(cfg, notion, settings=settings)
+
+        assert await bot.poll_and_publish_news_once() is False
+        notion.fetch_pending_tasks.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_news_config_command_saves_greeting_image_and_enabled(tmp_path: Path) -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        cfg = _make_config(tmp_path, news_channel_id=500)
+        settings = SettingsStore(cfg.settings_path)
+        bot = UpdateLoggerBot(cfg, notion, settings=settings)
+
+        attachment = MagicMock(spec=discord.Attachment)
+        attachment.filename = "banner.png"
+        attachment.content_type = "image/png"
+        attachment.size = 1024
+        attachment.read = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nbanner")
+
+        interaction = _make_interaction(_make_member(1, [300]))
+        await bot.handle_news_config_command(
+            interaction,
+            greeting="Всем привет! @everyone",
+            image=attachment,
+            enabled=True,
+        )
+
+        assert settings.get_news_settings().greeting == "Всем привет! @everyone"
+        assert settings.get_news_image_path() is not None
+        send_kwargs = interaction.followup.send.call_args.kwargs
+        assert send_kwargs["ephemeral"] is True
+        assert send_kwargs["embed"].image.url == "attachment://news_image.png"
+        assert isinstance(send_kwargs["file"], discord.File)
 
     asyncio.run(_run())

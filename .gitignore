@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Runtime state
+data/
+
 # Python
 __pycache__/
 *.py[cod]

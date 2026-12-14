@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from .models import NotionTask
+from .settings import DEFAULT_ALLOWED_STATUSES, normalize_statuses
 
 logger = logging.getLogger(__name__)
 
@@ -198,12 +199,20 @@ class NotionClient:
         if self._owns_client:
             await self._client.aclose()
 
-    async def _request(self, method: str, path: str, json_body: dict[str, Any]) -> dict[str, Any]:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         last_error: NotionAPIError | None = None
 
         for attempt in range(self._max_retries + 1):
             try:
-                response = await self._client.request(method, path, json=json_body)
+                if json_body is None:
+                    response = await self._client.request(method, path)
+                else:
+                    response = await self._client.request(method, path, json=json_body)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = NotionAPIError(f"Notion network error on {method} {path}: {exc}")
                 if attempt < self._max_retries:
@@ -286,12 +295,63 @@ class NotionClient:
         jitter = random.uniform(0.0, 0.25)
         return float(self._base_backoff * (2**attempt) + jitter)
 
-    async def fetch_pending_tasks(self) -> list[NotionTask]:
-        """Fetch all Done tasks with non-empty 'Для игроков' and empty 'Релиз'."""
+    async def fetch_available_statuses(self) -> list[str]:
+        """Fetch all configured status option names for 'Статус' from the Notion data source."""
+        path = f"/data_sources/{self._data_source_id}"
+        data = await self._request("GET", path)
+
+        properties = data.get("properties")
+        if not isinstance(properties, dict):
+            return []
+
+        status_prop = properties.get(PROP_STATUS)
+        if not isinstance(status_prop, dict):
+            return []
+
+        status_cfg = status_prop.get("status")
+        if not isinstance(status_cfg, dict):
+            return []
+
+        options = status_cfg.get("options")
+        if not isinstance(options, list):
+            return []
+
+        names: list[str] = []
+        seen: set[str] = set()
+        for option in options:
+            if not isinstance(option, dict):
+                continue
+            raw_name = option.get("name")
+            if isinstance(raw_name, str):
+                cleaned = raw_name.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    names.append(cleaned)
+        return names
+
+    async def fetch_pending_tasks(
+        self,
+        allowed_statuses: Sequence[str] = DEFAULT_ALLOWED_STATUSES,
+    ) -> list[NotionTask]:
+        """Fetch tasks matching allowed_statuses with non-empty 'Для игроков' and empty 'Релиз'."""
+        statuses = normalize_statuses(allowed_statuses)
+        if len(statuses) == 1:
+            status_filter: dict[str, Any] = {
+                "property": PROP_STATUS,
+                "status": {"equals": statuses[0]},
+            }
+        else:
+            status_filter = {
+                "or": [
+                    {"property": PROP_STATUS, "status": {"equals": status_name}}
+                    for status_name in statuses
+                ]
+            }
+
         path = f"/data_sources/{self._data_source_id}/query"
         base_filter = {
             "and": [
-                {"property": PROP_STATUS, "status": {"equals": STATUS_DONE}},
+                status_filter,
                 {"property": PROP_PLAYER_NOTE, "rich_text": {"is_not_empty": True}},
                 {"property": PROP_RELEASE, "rich_text": {"is_empty": True}},
             ]
