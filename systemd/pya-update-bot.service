@@ -1,0 +1,27 @@
+[Unit]
+Description=PRINT YOUR ANIMAL Discord Update Log Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pyabot
+Group=pyabot
+WorkingDirectory=/opt/pya-update-bot
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/opt/pya-update-bot/.env
+ExecStart=/opt/pya-update-bot/.venv/bin/python -m bot.main
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Basic hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/pya-update-bot
+
+[Install]
+WantedBy=multi-user.target

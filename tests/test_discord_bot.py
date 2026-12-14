@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
+
+import discord
+
+from bot.config import Config
+from bot.discord_bot import EMPTY_TASKS_MESSAGE, PreviewView, UpdateLoggerBot
+from bot.formatter import build_update_batch
+from bot.models import NotionTask
+from bot.notion import NotionAPIError
+
+
+def _make_config() -> Config:
+    return Config(
+        discord_token="test-token",
+        guild_id=100,
+        update_channel_id=200,
+        allowed_role_id=300,
+        notion_token="notion-token",
+        notion_data_source_id="ds-123",
+        timezone_name="Europe/Warsaw",
+        timezone=ZoneInfo("Europe/Warsaw"),
+    )
+
+
+def _make_member(user_id: int, role_ids: list[int]) -> discord.Member:
+    member = MagicMock(spec=discord.Member)
+    member.id = user_id
+    member.roles = [SimpleNamespace(id=rid) for rid in role_ids]
+    member.__str__ = lambda self: f"user#{user_id}"
+    return member
+
+
+def _make_interaction(member: discord.Member) -> MagicMock:
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.user = member
+    interaction.response = MagicMock()
+    interaction.response.is_done.return_value = False
+    interaction.response.send_message = AsyncMock()
+    interaction.response.defer = AsyncMock()
+    interaction.response.edit_message = AsyncMock()
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock(return_value=MagicMock(spec=discord.WebhookMessage))
+    return interaction
+
+
+def test_update_command_denies_user_without_role() -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        notion.fetch_pending_tasks = AsyncMock()
+        bot = UpdateLoggerBot(_make_config(), notion)
+
+        interaction = _make_interaction(_make_member(1, [999]))
+        await bot.handle_update_command(interaction, None)
+
+        interaction.response.send_message.assert_awaited_once()
+        _, kwargs = interaction.response.send_message.call_args
+        assert kwargs["ephemeral"] is True
+        notion.fetch_pending_tasks.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_update_command_empty_tasks_message() -> None:
+    async def _run() -> None:
+        notion = MagicMock()
+        notion.fetch_pending_tasks = AsyncMock(return_value=[])
+        bot = UpdateLoggerBot(_make_config(), notion)
+
+        interaction = _make_interaction(_make_member(1, [300]))
+        await bot.handle_update_command(interaction, None)
+
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        interaction.followup.send.assert_awaited_once_with(EMPTY_TASKS_MESSAGE, ephemeral=True)
+
+    asyncio.run(_run())
+
+
+def test_preview_publish_crossposts_and_marks_notion_and_blocks_double_click() -> None:
+    async def _run() -> None:
+        tasks = [
+            NotionTask("p-1", "PYA-1", 1, "T1", "Фича", "New filament added."),
+            NotionTask("p-2", "PYA-2", 2, "T2", "Баг", "Fixed crash."),
+        ]
+        batch = build_update_batch("Update 14.12", tasks)
+
+        notion = MagicMock()
+        notion.mark_tasks_released = AsyncMock(
+            return_value=[(tasks[1], NotionAPIError("fail", status_code=500))]
+        )
+        bot = UpdateLoggerBot(_make_config(), notion)
+
+        sent_message = MagicMock()
+        sent_message.id = 777
+        sent_message.jump_url = "https://discord.com/channels/100/200/777"
+        sent_message.publish = AsyncMock()
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 200
+        channel.is_news.return_value = True
+        channel.send = AsyncMock(return_value=sent_message)
+        bot.get_channel = MagicMock(return_value=channel)
+
+        view = PreviewView(bot=bot, batch=batch, author_id=42)
+        member = _make_member(42, [300])
+        interaction1 = _make_interaction(member)
+        interaction2 = _make_interaction(member)
+
+        await view.publish_button.callback(interaction1)
+        # Simulate second click immediately after
+        await view.publish_button.callback(interaction2)
+
+        # Channel send happened exactly once, without task IDs/footer
+        channel.send.assert_awaited_once()
+        public_embeds = channel.send.call_args.kwargs["embeds"]
+        assert len(public_embeds) == 1
+        assert public_embeds[0].footer.text is None
+        assert "PYA-" not in (public_embeds[0].description or "")
+
+        # Crosspost called on announcement channel
+        sent_message.publish.assert_awaited_once()
+
+        # Notion updated once with expected release label format
+        notion.mark_tasks_released.assert_awaited_once()
+        called_tasks, release_label = notion.mark_tasks_released.call_args.args
+        assert called_tasks == batch.tasks
+        assert release_label.startswith("Update 14.12 · ")
+
+        # Ephemeral summary contains line count, message link, and failed ID
+        interaction1.followup.send.assert_awaited_once()
+        summary_text = interaction1.followup.send.call_args.args[0]
+        assert "**2**" in summary_text
+        assert sent_message.jump_url in summary_text
+        assert "PYA-2" in summary_text
+        assert interaction1.followup.send.call_args.kwargs["ephemeral"] is True
+
+        # Second click was ignored safely
+        interaction2.response.defer.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_preview_publish_does_not_mark_notion_when_discord_send_fails() -> None:
+    async def _run() -> None:
+        tasks = [NotionTask("p-1", "PYA-1", 1, "T1", "Фича", "New filament added.")]
+        batch = build_update_batch("Update 14.12", tasks)
+
+        notion = MagicMock()
+        notion.mark_tasks_released = AsyncMock()
+        bot = UpdateLoggerBot(_make_config(), notion)
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 200
+        channel.send = AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Access")
+        )
+        bot.get_channel = MagicMock(return_value=channel)
+
+        view = PreviewView(bot=bot, batch=batch, author_id=42)
+        interaction = _make_interaction(_make_member(42, [300]))
+
+        await view.publish_button.callback(interaction)
+
+        notion.mark_tasks_released.assert_not_awaited()
+        interaction.followup.send.assert_awaited_once()
+        assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
+
+    asyncio.run(_run())
+
+
+def test_preview_cancel_does_not_publish_or_update_notion() -> None:
+    async def _run() -> None:
+        tasks = [NotionTask("p-1", "PYA-1", 1, "T1", "Фича", "New filament added.")]
+        batch = build_update_batch("Update 14.12", tasks)
+
+        notion = MagicMock()
+        notion.mark_tasks_released = AsyncMock()
+        bot = UpdateLoggerBot(_make_config(), notion)
+
+        view = PreviewView(bot=bot, batch=batch, author_id=42)
+        interaction = _make_interaction(_make_member(42, [300]))
+
+        await view.cancel_button.callback(interaction)
+
+        notion.mark_tasks_released.assert_not_awaited()
+        interaction.response.edit_message.assert_awaited_once()
+        assert all(child.disabled for child in view.children if isinstance(child, discord.ui.Button))
+
+    asyncio.run(_run())
+
+
+def test_preview_timeout_disables_buttons_and_does_not_update_notion() -> None:
+    async def _run() -> None:
+        tasks = [NotionTask("p-1", "PYA-1", 1, "T1", "Фича", "New filament added.")]
+        batch = build_update_batch("Update 14.12", tasks)
+
+        notion = MagicMock()
+        notion.mark_tasks_released = AsyncMock()
+        bot = UpdateLoggerBot(_make_config(), notion)
+
+        view = PreviewView(bot=bot, batch=batch, author_id=42)
+        preview_msg = MagicMock(spec=discord.WebhookMessage)
+        preview_msg.edit = AsyncMock()
+        view.preview_message = preview_msg
+
+        await view.on_timeout()
+
+        notion.mark_tasks_released.assert_not_awaited()
+        preview_msg.edit.assert_awaited_once()
+        assert all(child.disabled for child in view.children if isinstance(child, discord.ui.Button))
+
+    asyncio.run(_run())
