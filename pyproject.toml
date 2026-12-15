@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pya-update-logger"
 version = "1.0.0"
-description = "Discord update log bot for Roblox game PRINT YOUR ANIMAL powered by Google Sheets / Notion"
+description = "Multi-server Discord update log bot powered by Google Sheets"
 requires-python = ">=3.11"
 dependencies = [
     "discord.py>=2.4.0,<3.0.0",

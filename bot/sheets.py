@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .models import NotionTask
+from .models import Task
 from .settings import DEFAULT_ALLOWED_STATUSES, normalize_statuses
 from .source import DataSourceError
 
@@ -33,6 +33,8 @@ COL_RELEASE = "Релиз"
 
 REQUIRED_COLUMNS = (COL_STATUS, COL_PLAYER_NOTE, COL_RELEASE)
 ROW_ID_PREFIX = "ROW-"
+SPREADSHEET_URL_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9_-]+)")
+SPREADSHEET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{20,}$")
 A1_ROW_RE = re.compile(r"!([A-Z]+)(\d+)$")
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 TRAILING_INT_RE = re.compile(r"(\d+)$")
@@ -168,6 +170,66 @@ def _load_service_account_info(
     return parsed
 
 
+def parse_spreadsheet_id(text: str) -> str:
+    """Extract the spreadsheet ID from a Google Sheets link, or accept a bare ID."""
+    cleaned = text.strip()
+    match = SPREADSHEET_URL_RE.search(cleaned)
+    if match:
+        return match.group(1)
+    if SPREADSHEET_ID_RE.fullmatch(cleaned):
+        return cleaned
+    raise ValueError(
+        "Не похоже на ссылку на Google-таблицу. Нужна ссылка вида "
+        "https://docs.google.com/spreadsheets/d/<ID>/edit"
+    )
+
+
+class GoogleServiceAccountAuth:
+    """Shared Service Account OAuth2 token source for all spreadsheets."""
+
+    def __init__(
+        self,
+        *,
+        service_account_file: Path | None = None,
+        service_account_json: str | None = None,
+    ) -> None:
+        info = _load_service_account_info(
+            service_account_file=service_account_file,
+            service_account_json=service_account_json,
+        )
+        from google.oauth2 import service_account  # lazy import
+
+        self.client_email: str = str(info.get("client_email", ""))
+        self._credentials = service_account.Credentials.from_service_account_info(
+            info,
+            scopes=list(GOOGLE_SHEETS_SCOPES),
+        )
+        self._lock = asyncio.Lock()
+        logger.info("Loaded Google Service Account %s.", self.client_email)
+
+    async def get_token(self) -> str:
+        async with self._lock:
+            if not self._credentials.valid or not self._credentials.token:
+                try:
+                    await asyncio.to_thread(self._credentials.refresh, _HttpxAuthRequest())
+                except Exception as exc:
+                    logger.error("Failed to refresh Google OAuth2 access token: %s", exc)
+                    raise GoogleSheetsAPIError(
+                        f"Google OAuth2 token refresh failed: {exc}",
+                        status_code=401,
+                    ) from exc
+            return str(self._credentials.token)
+
+
+@dataclass(frozen=True, slots=True)
+class SheetInfo:
+    """Result of checking a spreadsheet during /setup."""
+
+    sheet_title: str
+    task_rows: int
+    statuses: tuple[str, ...]
+
+
 def _build_header_map(header_row: Sequence[str]) -> dict[str, int]:
     """Map normalized lowercase header names to 0-based column indices."""
     mapping: dict[str, int] = {}
@@ -238,47 +300,23 @@ class GoogleSheetsClient:
             base_url=GOOGLE_SHEETS_API_BASE_URL,
             timeout=httpx.Timeout(timeout),
         )
-        self._token_provider = token_provider
-        self._token_lock = asyncio.Lock()
-        self._credentials: Any = None
-
-        if self._token_provider is None:
-            info = _load_service_account_info(
+        if token_provider is None:
+            token_provider = GoogleServiceAccountAuth(
                 service_account_file=service_account_file,
                 service_account_json=service_account_json,
-            )
-            from google.oauth2 import service_account  # lazy import so tests without google-auth fail cleanly
+            ).get_token
+        self._token_provider = token_provider
 
-            self._credentials = service_account.Credentials.from_service_account_info(
-                info,
-                scopes=list(GOOGLE_SHEETS_SCOPES),
-            )
-            logger.info(
-                "Initialized Google Sheets client for spreadsheet %s (service_account=%s).",
-                self._spreadsheet_id,
-                info.get("client_email", "unknown"),
-            )
+    @property
+    def spreadsheet_id(self) -> str:
+        return self._spreadsheet_id
 
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
 
     async def _get_access_token(self) -> str:
-        if self._token_provider is not None:
-            return await self._token_provider()
-
-        async with self._token_lock:
-            assert self._credentials is not None
-            if not self._credentials.valid or not self._credentials.token:
-                try:
-                    await asyncio.to_thread(self._credentials.refresh, _HttpxAuthRequest())
-                except Exception as exc:
-                    logger.error("Failed to refresh Google OAuth2 access token: %s", exc)
-                    raise GoogleSheetsAPIError(
-                        f"Google OAuth2 token refresh failed: {exc}",
-                        status_code=401,
-                    ) from exc
-            return str(self._credentials.token)
+        return await self._token_provider()
 
     async def _request(
         self,
@@ -486,7 +524,7 @@ class GoogleSheetsClient:
     async def fetch_pending_tasks(
         self,
         allowed_statuses: Sequence[str] = DEFAULT_ALLOWED_STATUSES,
-    ) -> list[NotionTask]:
+    ) -> list[Task]:
         """Fetch rows matching allowed_statuses with non-empty 'Для игроков' and empty 'Релиз'."""
         statuses = normalize_statuses(allowed_statuses)
         allowed_fold = {status.casefold() for status in statuses}
@@ -512,7 +550,7 @@ class GoogleSheetsClient:
                 return ""
             return row[idx]
 
-        tasks: list[NotionTask] = []
+        tasks: list[Task] = []
         for row_offset, row in enumerate(rows[1:], start=2):
             status_val = _cell(row, idx_status).strip()
             if status_val.casefold() not in allowed_fold:
@@ -534,7 +572,7 @@ class GoogleSheetsClient:
             release_cell_a1 = f"{quoted_sheet}!{release_col_letter}{row_offset}"
 
             tasks.append(
-                NotionTask(
+                Task(
                     page_id=release_cell_a1,
                     display_id=display_id,
                     id_number=id_number,
@@ -546,6 +584,22 @@ class GoogleSheetsClient:
 
         logger.info("Fetched %d pending task(s) from Google Sheets tab %r.", len(tasks), sheet_title)
         return tasks
+
+    async def inspect(self) -> SheetInfo:
+        """Check access and required columns; used by /setup to validate a spreadsheet."""
+        sheet_title, rows = await self._read_all_rows()
+        if not rows:
+            raise GoogleSheetsAPIError(
+                f"Лист «{sheet_title}» пустой: в первой строке должны быть заголовки колонок.",
+                code="missing_columns",
+            )
+        self._require_headers(_build_header_map(rows[0]), sheet_title)
+        statuses = await self.fetch_available_statuses()
+        return SheetInfo(
+            sheet_title=sheet_title,
+            task_rows=sum(1 for row in rows[1:] if any(cell.strip() for cell in row)),
+            statuses=tuple(statuses),
+        )
 
     async def fetch_available_statuses(self) -> list[str]:
         """Collect status options from Google Sheets data validation (row 2) and column values."""
@@ -612,9 +666,9 @@ class GoogleSheetsClient:
 
     async def mark_tasks_released(
         self,
-        tasks: Sequence[NotionTask],
+        tasks: Sequence[Task],
         release_label: str,
-    ) -> list[tuple[NotionTask, DataSourceError]]:
+    ) -> list[tuple[Task, DataSourceError]]:
         """Batch-write release_label into each task's 'Релиз' cell in Google Sheets."""
         if not tasks:
             return []
@@ -641,7 +695,7 @@ class GoogleSheetsClient:
             logger.error("Failed to batch-update Google Sheets 'Релиз' cells: %s", exc)
             return [(task, exc) for task in tasks]
 
-    async def _current_release_ranges(self, tasks: Sequence[NotionTask]) -> list[str]:
+    async def _current_release_ranges(self, tasks: Sequence[Task]) -> list[str]:
         """Return the 'Релиз' cell for each task, re-located by its ID in case rows moved.
 
         Rows may be sorted or inserted between the preview and the publish click, so the row number
@@ -691,3 +745,56 @@ class GoogleSheetsClient:
                 )
             result.append(new_range)
         return result
+
+
+class SheetsClientFactory:
+    """Creates and caches one GoogleSheetsClient per (spreadsheet, tab), sharing auth and HTTP pool."""
+
+    def __init__(
+        self,
+        *,
+        token_provider: Callable[[], Awaitable[str]],
+        service_account_email: str = "",
+        http_client: httpx.AsyncClient | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self._token_provider = token_provider
+        self.service_account_email = service_account_email
+        self._owns_client = http_client is None
+        self._http_client = http_client or httpx.AsyncClient(
+            base_url=GOOGLE_SHEETS_API_BASE_URL,
+            timeout=httpx.Timeout(timeout),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+        self._clients: dict[tuple[str, str | None], GoogleSheetsClient] = {}
+
+    @classmethod
+    def from_service_account(
+        cls,
+        *,
+        service_account_file: Path | None = None,
+        service_account_json: str | None = None,
+    ) -> SheetsClientFactory:
+        auth = GoogleServiceAccountAuth(
+            service_account_file=service_account_file,
+            service_account_json=service_account_json,
+        )
+        return cls(token_provider=auth.get_token, service_account_email=auth.client_email)
+
+    def client_for(self, spreadsheet_id: str, sheet_name: str | None = None) -> GoogleSheetsClient:
+        key = (spreadsheet_id, sheet_name or None)
+        client = self._clients.get(key)
+        if client is None:
+            client = GoogleSheetsClient(
+                spreadsheet_id,
+                sheet_name=sheet_name,
+                http_client=self._http_client,
+                token_provider=self._token_provider,
+            )
+            self._clients[key] = client
+        return client
+
+    async def aclose(self) -> None:
+        self._clients.clear()
+        if self._owns_client:
+            await self._http_client.aclose()

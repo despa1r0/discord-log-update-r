@@ -3,12 +3,11 @@ from __future__ import annotations
 import logging
 import sys
 
-from .config import Config, ConfigError, load_config
+from .config import ConfigError, load_config
 from .discord_bot import UpdateLoggerBot
-from .notion import NotionClient
-from .settings import SettingsStore
-from .sheets import GoogleSheetsClient
-from .source import DataSourceError, TaskSource
+from .settings import GuildSettingsStore
+from .sheets import SheetsClientFactory
+from .source import DataSourceError
 
 
 def configure_logging() -> None:
@@ -31,25 +30,6 @@ def configure_logging() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
-def build_task_source(config: Config) -> TaskSource:
-    """Instantiate the active task data source (Google Sheets by default, or Notion)."""
-    if config.data_source == "notion":
-        assert config.notion_token is not None
-        assert config.notion_data_source_id is not None
-        return NotionClient(
-            token=config.notion_token,
-            data_source_id=config.notion_data_source_id,
-        )
-
-    assert config.google_spreadsheet_id is not None
-    return GoogleSheetsClient(
-        spreadsheet_id=config.google_spreadsheet_id,
-        sheet_name=config.google_sheet_name,
-        service_account_file=config.google_service_account_file,
-        service_account_json=config.google_service_account_json,
-    )
-
-
 def main() -> None:
     configure_logging()
     logger = logging.getLogger(__name__)
@@ -60,19 +40,26 @@ def main() -> None:
         logger.error("Configuration error: %s", exc)
         sys.exit(1)
 
-    logger.info(
-        "Starting PRINT YOUR ANIMAL update log bot (data_source=%s)...",
-        config.data_source,
-    )
-    settings = SettingsStore(config.settings_path)
     try:
-        source = build_task_source(config)
+        sources = SheetsClientFactory.from_service_account(
+            service_account_file=config.google_service_account_file,
+            service_account_json=config.google_service_account_json,
+        )
     except DataSourceError as exc:
-        logger.error("Failed to initialize %s client: %s", config.data_source, exc)
+        logger.error("Failed to load Google Service Account: %s", exc)
         sys.exit(1)
 
-    bot = UpdateLoggerBot(config=config, source=source, settings=settings)
-    bot.run(config.discord_token, log_handler=None)
+    store = GuildSettingsStore(config.database_path, default_timezone=config.default_timezone)
+    logger.info(
+        "Starting multi-server update log bot (database=%s, legacy_import=%s)...",
+        config.database_path,
+        "yes" if config.legacy else "no",
+    )
+    bot = UpdateLoggerBot(config=config, store=store, sources=sources)
+    try:
+        bot.run(config.discord_token, log_handler=None)
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

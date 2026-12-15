@@ -4,6 +4,8 @@
 !.env.example
 credentials/
 *service-account*.json
+# Any JSON in the repo root (e.g. a downloaded Google key)
+/*.json
 
 # Runtime state
 data/

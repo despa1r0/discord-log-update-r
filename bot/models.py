@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
-class NotionTask:
-    """A single Notion task eligible for inclusion in an update log."""
+class Task:
+    """A single spreadsheet task eligible for inclusion in an update log."""
 
     page_id: str
     display_id: str
@@ -17,13 +17,13 @@ class NotionTask:
 
 @dataclass(frozen=True, slots=True)
 class UpdateLine:
-    """A formatted changelog item, linked to all underlying Notion tasks."""
+    """A formatted changelog item, linked to all underlying tasks."""
 
     emoji: str
     group_label: str
     text: str
     formatted: str
-    tasks: tuple[NotionTask, ...]
+    tasks: tuple[Task, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +32,7 @@ class UpdateBatch:
 
     title: str
     lines: tuple[UpdateLine, ...]
-    tasks: tuple[NotionTask, ...]
+    tasks: tuple[Task, ...]
 
     @property
     def task_ids(self) -> list[str]:

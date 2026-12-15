@@ -3,11 +3,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from .models import NotionTask
+from .models import Task
 
 
 class DataSourceError(Exception):
-    """Base error raised when a backing task source (Google Sheets / Notion) fails."""
+    """Base error raised when a backing task source (Google Sheets) fails."""
 
     def __init__(
         self,
@@ -32,14 +32,14 @@ class TaskSource(Protocol):
 
     source_name: str
 
-    async def fetch_pending_tasks(self, allowed_statuses: Sequence[str]) -> list[NotionTask]: ...
+    async def fetch_pending_tasks(self, allowed_statuses: Sequence[str]) -> list[Task]: ...
 
     async def fetch_available_statuses(self) -> list[str]: ...
 
     async def mark_tasks_released(
         self,
-        tasks: Sequence[NotionTask],
+        tasks: Sequence[Task],
         release_label: str,
-    ) -> list[tuple[NotionTask, DataSourceError]]: ...
+    ) -> list[tuple[Task, DataSourceError]]: ...
 
     async def aclose(self) -> None: ...

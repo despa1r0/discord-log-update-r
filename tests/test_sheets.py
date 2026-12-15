@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from bot.models import NotionTask
+from bot.models import Task
 from bot.sheets import (
     GOOGLE_SHEETS_API_BASE_URL,
     GoogleSheetsAPIError,
@@ -205,9 +205,9 @@ def test_mark_tasks_released_relocates_moved_rows_by_id() -> None:
         return httpx.Response(200, json={"totalUpdatedCells": 3})
 
     tasks = [
-        NotionTask("'Задачи'!F2", "PYA-12", 12, "T1", "Фича", "Line 1"),
-        NotionTask("'Задачи'!F3", "PYA-15", 15, "T2", "Баг", "Line 2"),
-        NotionTask("'Задачи'!F7", "ROW-7", 7, "T7", "Баг", "No id row"),
+        Task("'Задачи'!F2", "PYA-12", 12, "T1", "Фича", "Line 1"),
+        Task("'Задачи'!F3", "PYA-15", 15, "T2", "Баг", "Line 2"),
+        Task("'Задачи'!F7", "ROW-7", 7, "T7", "Баг", "No id row"),
     ]
 
     async def _run() -> None:
@@ -238,7 +238,7 @@ def test_mark_tasks_released_falls_back_to_cached_cells_when_reread_fails() -> N
         captured.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={})
 
-    tasks = [NotionTask("'Задачи'!K11", "10", 10, "T", "Фича", "Line")]
+    tasks = [Task("'Задачи'!K11", "10", 10, "T", "Фича", "Line")]
 
     async def _run() -> None:
         client = _make_sheets_client(handler, sheet_name="Задачи")
@@ -359,5 +359,75 @@ def test_sheets_retries_on_429_and_5xx() -> None:
         assert tasks == []
         assert attempts == 3
         assert sleeps[0] == 1.0
+
+    asyncio.run(_run())
+
+
+def test_parse_spreadsheet_id_from_link_or_bare_id() -> None:
+    from bot.sheets import parse_spreadsheet_id
+
+    sheet_id = "1EK7CZA-1-im7zRWLP5KsjlhHl75LF3zpI7ALbddiSzQ"
+    assert parse_spreadsheet_id(f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid=1#gid=1") == sheet_id
+    assert parse_spreadsheet_id(f"  {sheet_id}  ") == sheet_id
+    with pytest.raises(ValueError):
+        parse_spreadsheet_id("https://example.com/not-a-sheet")
+
+
+def test_client_factory_caches_clients_and_shares_http_pool() -> None:
+    from bot.sheets import SheetsClientFactory
+
+    async def fake_token() -> str:
+        return "t"
+
+    async def _run() -> None:
+        factory = SheetsClientFactory(token_provider=fake_token, service_account_email="bot@x.iam.gserviceaccount.com")
+        a1 = factory.client_for("sheet-A")
+        a2 = factory.client_for("sheet-A")
+        a_named = factory.client_for("sheet-A", "Задачи")
+        b = factory.client_for("sheet-B")
+        assert a1 is a2
+        assert a1 is not a_named and a1 is not b
+        assert a1._client is b._client  # shared connection pool
+        assert factory.service_account_email.endswith("gserviceaccount.com")
+        await factory.aclose()
+
+    asyncio.run(_run())
+
+
+def test_inspect_reports_tab_rows_and_statuses() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/values/" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "values": [
+                        REAL_HEADER,
+                        ["1", "A", "Бэклог", "Баг"],
+                        ["2", "B", "Готово", "Фича", "", "", "", "", "", "Note", ""],
+                        [],
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"sheets": []})
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler, sheet_name="Задачи")
+        info = await client.inspect()
+        assert info.sheet_title == "Задачи"
+        assert info.task_rows == 2
+        assert info.statuses == ("Бэклог", "Готово")
+
+    asyncio.run(_run())
+
+
+def test_inspect_rejects_sheet_without_required_columns() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"values": [["PRINT YOUR ANIMAL: готовность проекта"]]})
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler, sheet_name="Сводка")
+        with pytest.raises(GoogleSheetsAPIError) as exc_info:
+            await client.inspect()
+        assert "Сводка" in exc_info.value.user_message()
 
     asyncio.run(_run())

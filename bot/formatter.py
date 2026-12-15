@@ -5,7 +5,7 @@ from datetime import datetime
 
 import discord
 
-from .models import NotionTask, UpdateBatch, UpdateLine
+from .models import Task, UpdateBatch, UpdateLine
 
 # Group order, emoji, and section title per specification
 TYPE_ORDER_AND_META: dict[str, tuple[int, str, str]] = {
@@ -43,7 +43,7 @@ def resolve_title(raw_title: str | None, now: datetime) -> str:
 
 
 def format_release_label(title: str, published_at: datetime) -> str:
-    """Build the Notion 'Релиз' label: '<title> · <YYYY-MM-DD HH:MM>'."""
+    """Build the 'Релиз' label: '<title> · <YYYY-MM-DD HH:MM>'."""
     return f"{title} · {published_at.strftime('%Y-%m-%d %H:%M')}"
 
 
@@ -71,20 +71,20 @@ def _group_meta(task_type: str | None) -> tuple[int, str, str]:
     return TYPE_ORDER_AND_META.get(task_type.strip(), DEFAULT_GROUP)
 
 
-def _task_sort_key(task: NotionTask) -> tuple[int, int, int, str, str]:
+def _task_sort_key(task: Task) -> tuple[int, int, int, str, str]:
     group_rank, _, _ = _group_meta(task.task_type)
     has_no_number = 0 if task.id_number is not None else 1
     number_val = task.id_number if task.id_number is not None else 0
     return (group_rank, has_no_number, number_val, task.display_id, task.page_id)
 
 
-def build_update_batch(title: str, tasks: Sequence[NotionTask]) -> UpdateBatch:
-    """Group, sort, clean, and deduplicate Notion tasks into an UpdateBatch."""
+def build_update_batch(title: str, tasks: Sequence[Task]) -> UpdateBatch:
+    """Group, sort, clean, and deduplicate tasks into an UpdateBatch."""
     sorted_tasks = sorted(tasks, key=_task_sort_key)
 
     # Key: (emoji, group_label, cleaned_text) -> list of underlying tasks
-    grouped_tasks_by_item: dict[tuple[str, str, str], list[NotionTask]] = {}
-    included_tasks: list[NotionTask] = []
+    grouped_tasks_by_item: dict[tuple[str, str, str], list[Task]] = {}
+    included_tasks: list[Task] = []
     included_page_ids: set[str] = set()
 
     for task in sorted_tasks:
@@ -138,7 +138,7 @@ def build_manual_batch(title: str, sections: Sequence[tuple[str | None, str]]) -
     The returned batch has no linked tasks, so publishing it never touches the data source.
     """
     pseudo_tasks = [
-        NotionTask(
+        Task(
             page_id=f"manual-{idx}",
             display_id=f"MANUAL-{idx}",
             id_number=idx,

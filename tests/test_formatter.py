@@ -14,15 +14,15 @@ from bot.formatter import (
     format_release_label,
     resolve_title,
 )
-from bot.models import NotionTask
+from bot.models import Task
 
 
 def _task(
     number: int,
     note: str,
     task_type: str | None = "Фича",
-) -> NotionTask:
-    return NotionTask(
+) -> Task:
+    return Task(
         page_id=f"page-{number}",
         display_id=f"PYA-{number}",
         id_number=number,
