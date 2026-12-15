@@ -10,6 +10,7 @@ import httpx
 
 from .models import NotionTask
 from .settings import DEFAULT_ALLOWED_STATUSES, normalize_statuses
+from .source import DataSourceError
 
 logger = logging.getLogger(__name__)
 
@@ -30,19 +31,8 @@ RETRYABLE_STATUS_CODES = frozenset({409, 429, 500, 502, 503, 504})
 MAX_NOTION_RICH_TEXT_CHUNK = 2000
 
 
-class NotionAPIError(Exception):
+class NotionAPIError(DataSourceError):
     """Error raised when a Notion API request fails."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: int | None = None,
-        code: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
 
     def user_message(self) -> str:
         """Return a safe, concise Russian error description for Discord responses."""
@@ -167,6 +157,8 @@ def _extract_error_details(response: httpx.Response) -> tuple[str | None, str]:
 
 class NotionClient:
     """Async Notion API client using the 2025-09-03 data_sources API."""
+
+    source_name = "Notion"
 
     def __init__(
         self,

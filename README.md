@@ -1,46 +1,61 @@
 # PRINT YOUR ANIMAL — Discord Update Log & Auto-News Bot
 
-Discord-бот, который работает с базой задач в Notion (API `2025-09-03`, data sources):
-- **Автоматически публикует новости** в `NEWS_CHANNEL_ID`, как только в Notion появляются задачи с подходящим статусом, заполненным полем «Для игроков» и пустым полем «Релиз» — с заданным приветствием над embed (работают `@everyone` / пинги ролей) и сохранённым фото-баннером внутри embed.
+Discord-бот, который работает с **Google Sheets** (по умолчанию) или **Notion** (переключается через `DATA_SOURCE` в `.env`):
+- **Автоматически публикует новости** в `NEWS_CHANNEL_ID`, как только в таблице появляются строки с подходящим статусом, заполненным полем «Для игроков» и пустым полем «Релиз» — с заданным приветствием над embed (работают `@everyone` / пинги ролей) и сохранённым фото-баннером внутри embed.
 - Поддерживает ручную публикацию с предпросмотром через `/update` (в `UPDATE_CHANNEL_ID`).
-- После успешной отправки в Discord проставляет метку релиза в Notion (`<title> · <YYYY-MM-DD HH:MM>`), чтобы задачи не дублировались.
+- После успешной отправки в Discord сам записывает метку релиза (`<title> · <YYYY-MM-DD HH:MM>`) в колонку «Релиз», чтобы задачи не дублировались.
 
 ## Команды в Discord
 Все команды доступны только участникам с ролью `ALLOWED_ROLE_ID`, все служебные ответы и предпросмотры — эфемерные:
-- `/news_config [greeting] [image] [clear_image] [enabled]` — настроить фиксированное приветствие над embed (поддерживает `@everyone`, `<@&ROLE_ID>` и `\n` для переноса строк; `-` очищает), прикрепить фото-баннер (сохраняется локально в `data/`, ссылка никогда не протухнет) и включить/поставить на паузу автопубликацию. Вызов без параметров показывает текущие настройки и предпросмотр.
-- `/statuses [statuses]` — выбрать в интерактивном меню (подгружается напрямую из Notion) или задать через запятую статусы, по которым бот забирает задачи (по умолчанию: **`На проверке`** и **`Готово`**).
+- `/news_config [greeting] [image] [clear_image] [enabled]` — настроить фиксированное приветствие над embed (`@everyone`, `<@&ROLE_ID>`, `\n`; `-` очищает), прикрепить фото-баннер (сохраняется в `data/`) и включить/приостановить автопостинг. Вызов без параметров показывает текущие настройки и предпросмотр.
+- `/statuses [statuses]` — выбрать в интерактивном меню (подгружается из Google Sheets / Notion) или задать через запятую статусы, по которым бот забирает задачи (по умолчанию: **`На проверке`** и **`Готово`**).
 - `/update [title]` — ручной сбор и публикация апдейт-лога с предпросмотром и кнопками «Опубликовать» / «Отмена».
+- `/patch_note [target]` — написать патч-лог вручную, без таблицы. Открывается форма: заголовок и разделы **New**, **Balance**, **Bug Fixes**, **Other** (каждая строка — отдельный пункт, пустые разделы пропускаются). Дальше — предпросмотр с кнопками «Опубликовать» / «Отмена». `target`: канал апдейтов (по умолчанию) или канал новостей (с приветствием и фото-баннером из `/news_config`). Таблица при этом не изменяется.
+
+## Настройка Google Sheets (Service Account)
+
+1. Откройте [Google Cloud Console](https://console.cloud.google.com/), создайте или выберите проект.
+2. Включите **Google Sheets API** (*APIs & Services → Library → Google Sheets API → Enable*).
+3. Создайте сервисный аккаунт (*IAM & Admin → Service Accounts → Create Service Account*), затем во вкладке **Keys → Add Key → Create new key → JSON** скачайте JSON-файл ключа.
+4. Скопируйте `client_email` из скачанного JSON (выглядит как `...@....iam.gserviceaccount.com`) и откройте доступ к вашей Google-таблице (**Поделиться / Share**) на этот email с правами **Редактор (Editor)**.
+5. Скопируйте ID таблицы из её URL:
+   `https://docs.google.com/spreadsheets/d/<GOOGLE_SPREADSHEET_ID>/edit`
+6. В первой строке листа с задачами должны быть заголовки: `Задача`, `ID`, `Статус`, `Тип`, `Для игроков`, `Релиз` (обязательны `Статус`, `Для игроков`, `Релиз`; если `ID` пустой — подставится `ROW-<номер>`). Порядок колонок не важен, лишние колонки (`Область`, `Приоритет`, `Исполнитель` и т.д.) игнорируются.
+7. Если `GOOGLE_SHEET_NAME` не задан, бот сам найдёт лист, в первой строке которого есть обязательные колонки (например, «Задачи», даже если первым идёт лист «Сводка»).
+8. Тип задачи определяет раздел в посте: `Фича` → 🆕 New, `Баланс` → ⚖️ Balance, `Баг` → 🐛 Bug Fixes, всё остальное (`Правила Roblox`, `Вопрос`, …) → ✨ Other.
+9. Перед записью «Релиз» бот заново находит строки по `ID`, поэтому сортировка листа во время предпросмотра не сломает отметки.
 
 ## Настройка `.env`
 
 Скопируйте [.env.example](.env.example) в `.env`:
+- `DATA_SOURCE` — `sheets` (по умолчанию) или `notion`
 - `DISCORD_TOKEN` — токен Discord-бота
-- `GUILD_ID` — ID Discord-сервера (можно указать **несколько через запятую**, команды появятся на всех серверах)
-- `UPDATE_CHANNEL_ID` — ID канала для ручной команды `/update` (можно указать несколько через запятую — бот выберет канал текущего сервера)
-- `NEWS_CHANNEL_ID` — ID канала для автоматических новостей (можно указать **несколько через запятую** — бот разошлёт новость сразу во все указанные каналы; если оставить пустым — автопубликация выключена)
-- `NEWS_POLL_INTERVAL_SECONDS` — интервал опроса Notion в секундах (необязательно, по умолчанию `60`, минимум `15`)
-- `ALLOWED_ROLE_ID` — ID роли с правами управления ботом (можно указать **несколько через запятую** для разных серверов)
-- `NOTION_TOKEN` — токен Internal Integration из Notion
-- `NOTION_DATA_SOURCE_ID` — ID data source базы задач в Notion (не Database ID)
+- `GUILD_ID` — ID Discord-сервера (можно несколько через запятую)
+- `UPDATE_CHANNEL_ID` — ID канала для `/update` (можно несколько через запятую)
+- `NEWS_CHANNEL_ID` — ID канала для автоновостей (необязательно; можно несколько через запятую)
+- `NEWS_POLL_INTERVAL_SECONDS` — интервал опроса в секундах (по умолчанию `60`, минимум `15`)
+- `ALLOWED_ROLE_ID` — ID роли с правами управления ботом (можно несколько через запятую)
+- `GOOGLE_SPREADSHEET_ID` — ID Google-таблицы
+- `GOOGLE_SHEET_NAME` — имя листа с задачами (необязательно; если пусто — бот найдёт лист с нужными колонками сам)
+- `GOOGLE_SERVICE_ACCOUNT_FILE` — путь к JSON-ключу (в Docker: `/app/credentials/google-service-account.json`)
+- `GOOGLE_SERVICE_ACCOUNT_JSON` — альтернатива файлу: JSON целиком или в base64 прямо в `.env`
+- `NOTION_TOKEN` / `NOTION_DATA_SOURCE_ID` — нужны только если выставите `DATA_SOURCE=notion`
 - `TIMEZONE` — IANA-таймзона (по умолчанию `Europe/Warsaw`)
 
-> Настройки из `/news_config` (приветствие, фото-баннер, включение автопостинга) и `/statuses` хранятся глобально в `data/settings.json` и применяются сразу для **всех** указанных серверов.
+> Настройки из `/news_config` и `/statuses` хранятся глобально в `data/settings.json` и применяются сразу для всех серверов.
 
-### Права в Discord
-- Scopes при приглашении: `bot` и `applications.commands`.
-- Права в каналах (`UPDATE_CHANNEL_ID` и `NEWS_CHANNEL_ID`): `View Channel`, `Send Messages`, `Embed Links`, `Attach Files`, `Manage Messages` (для crosspost в Announcement-канале). Если в приветствии используется `@everyone` или пинг роли — также `Mention @everyone, @here, and All Roles`.
-- Привилегированные Gateway Intents **не требуются**.
-
-### Права в Notion
-- Internal Integration (`Read content`, `Update content`), подключённая к базе через **••• → Connections**.
-- Точные названия колонок: `Задача` (`title`), `ID` (`unique_id`), `Статус` (`status`), `Тип` (`select`), `Для игроков` (`rich_text`), `Релиз` (`rich_text`).
-
-## Деплой на Linux VPS через Docker (рекомендуется)
+## Деплой на Linux VPS через Docker
 
 ```bash
 cd /opt/pya-update-bot
+mkdir -p credentials
+# Положите скачанный JSON-ключ сервисного аккаунта сюда:
+# credentials/google-service-account.json
+chmod 600 credentials/google-service-account.json
+
 cp .env.example .env
 nano .env
+# Укажите GOOGLE_SERVICE_ACCOUNT_FILE=/app/credentials/google-service-account.json
 chmod 600 .env
 
 docker compose up -d --build
@@ -49,33 +64,8 @@ docker compose up -d --build
 Полезные команды:
 ```bash
 docker compose logs -f            # логи в реальном времени
-docker compose up -d --build      # пересборка и обновление
+docker compose up -d --build      # пересборка и обновление (настройки в bot_data сохраняются)
 docker compose down               # остановка
-```
-
-Все настройки (`/statuses`, приветствие и сохранённое фото из `/news_config`) хранятся в именованном Docker-томе `bot_data` (`/app/data`) и переживают перезапуски и пересборку контейнера.
-
-## Альтернатива: запуск через systemd без Docker
-
-```bash
-sudo useradd --system --home-dir /opt/pya-update-bot --shell /usr/sbin/nologin pyabot
-sudo mkdir -p /opt/pya-update-bot/data
-sudo cp -r . /opt/pya-update-bot
-cd /opt/pya-update-bot
-
-sudo python3 -m venv .venv
-sudo .venv/bin/pip install --upgrade pip
-sudo .venv/bin/pip install -r requirements.txt
-
-sudo cp .env.example .env
-sudo nano .env
-sudo chmod 600 .env
-sudo chown -R pyabot:pyabot /opt/pya-update-bot
-
-sudo cp systemd/pya-update-bot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now pya-update-bot.service
-sudo journalctl -u pya-update-bot.service -f
 ```
 
 ## Тесты

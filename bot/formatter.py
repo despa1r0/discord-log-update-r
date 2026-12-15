@@ -123,6 +123,36 @@ def build_update_batch(title: str, tasks: Sequence[NotionTask]) -> UpdateBatch:
     )
 
 
+# Sections offered by the manual /patch_note form: (task type, form label, placeholder)
+MANUAL_SECTIONS: tuple[tuple[str | None, str, str], ...] = (
+    ("Фича", "🆕 New — новое", "Каждая строка — отдельный пункт"),
+    ("Баланс", "⚖️ Balance — баланс", "Каждая строка — отдельный пункт"),
+    ("Баг", "🐛 Bug Fixes — исправления", "Каждая строка — отдельный пункт"),
+    (None, "✨ Other — прочее", "Каждая строка — отдельный пункт"),
+)
+
+
+def build_manual_batch(title: str, sections: Sequence[tuple[str | None, str]]) -> UpdateBatch:
+    """Build an UpdateBatch from manually written section texts (one bullet per line).
+
+    The returned batch has no linked tasks, so publishing it never touches the data source.
+    """
+    pseudo_tasks = [
+        NotionTask(
+            page_id=f"manual-{idx}",
+            display_id=f"MANUAL-{idx}",
+            id_number=idx,
+            title="",
+            task_type=task_type,
+            player_note=text,
+        )
+        for idx, (task_type, text) in enumerate(sections, start=1)
+        if text and text.strip()
+    ]
+    batch = build_update_batch(title, pseudo_tasks)
+    return UpdateBatch(title=batch.title, lines=batch.lines, tasks=())
+
+
 def _render_markdown_blocks(batch: UpdateBatch) -> list[str]:
     """Render title, section headers (##), and enlarged bullet items (### •) as ordered blocks."""
     sections: list[tuple[str, list[str]]] = []

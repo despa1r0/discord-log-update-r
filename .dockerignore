@@ -2,6 +2,8 @@
 .gitignore
 .env
 .env.*
+credentials/
+*service-account*.json
 .venv/
 venv/
 __pycache__/

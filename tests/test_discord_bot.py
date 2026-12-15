@@ -9,8 +9,8 @@ from zoneinfo import ZoneInfo
 import discord
 
 from bot.config import Config
-from bot.discord_bot import PreviewView, StatusSelectView, UpdateLoggerBot
-from bot.formatter import build_update_batch
+from bot.discord_bot import ManualPatchModal, PreviewView, StatusSelectView, UpdateLoggerBot
+from bot.formatter import build_manual_batch, build_update_batch
 from bot.models import NotionTask
 from bot.notion import NotionAPIError
 from bot.settings import SettingsStore
@@ -30,10 +30,10 @@ def _make_config(
         guild_ids=guild_ids,
         update_channel_ids=update_channel_ids,
         allowed_role_ids=allowed_role_ids,
-        notion_token="notion-token",
-        notion_data_source_id="ds-123",
         timezone_name="Europe/Warsaw",
         timezone=ZoneInfo("Europe/Warsaw"),
+        data_source="sheets",
+        google_spreadsheet_id="sheet-123",
         settings_path=settings_path,
         news_channel_ids=news_channel_ids,
     )
@@ -80,22 +80,24 @@ def test_update_command_denies_user_without_role() -> None:
 
 def test_update_command_empty_tasks_message(tmp_path: Path) -> None:
     async def _run() -> None:
-        notion = MagicMock()
-        notion.fetch_pending_tasks = AsyncMock(return_value=[])
+        source = MagicMock()
+        source.source_name = "Google Sheets"
+        source.fetch_pending_tasks = AsyncMock(return_value=[])
         cfg = _make_config(tmp_path)
         settings = SettingsStore(cfg.settings_path)
-        bot = UpdateLoggerBot(cfg, notion, settings=settings)
+        bot = UpdateLoggerBot(cfg, source, settings=settings)
 
         interaction = _make_interaction(_make_member(1, [300]))
         await bot.handle_update_command(interaction, None)
 
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        notion.fetch_pending_tasks.assert_awaited_once_with(
+        source.fetch_pending_tasks.assert_awaited_once_with(
             allowed_statuses=("На проверке", "Готово")
         )
         interaction.followup.send.assert_awaited_once()
         sent_text = interaction.followup.send.call_args.args[0]
         assert "Нечего публиковать" in sent_text
+        assert "Google Sheets" in sent_text
         assert "На проверке" in sent_text
         assert "Готово" in sent_text
         assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
@@ -435,5 +437,170 @@ def test_news_config_command_saves_greeting_image_and_enabled(tmp_path: Path) ->
         assert send_kwargs["ephemeral"] is True
         assert send_kwargs["embed"].image.url == "attachment://news_image.png"
         assert isinstance(send_kwargs["file"], discord.File)
+
+    asyncio.run(_run())
+
+
+def test_patch_note_command_denies_user_without_role(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        bot = UpdateLoggerBot(cfg, MagicMock(), settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(1, [999]))
+        interaction.response.send_modal = AsyncMock()
+        await bot.handle_patch_note_command(interaction)
+
+        interaction.response.send_modal.assert_not_awaited()
+        interaction.response.send_message.assert_awaited_once()
+        assert interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+
+    asyncio.run(_run())
+
+
+def test_patch_note_command_opens_modal_with_default_title(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        bot = UpdateLoggerBot(cfg, MagicMock(), settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(1, [300]))
+        interaction.response.send_modal = AsyncMock()
+        await bot.handle_patch_note_command(interaction, target="update")
+
+        interaction.response.send_modal.assert_awaited_once()
+        modal = interaction.response.send_modal.call_args.args[0]
+        assert isinstance(modal, ManualPatchModal)
+        assert modal.target == "update"
+        assert modal.title_input.default.startswith("Update ")
+        assert len(modal.children) == 5  # title + 4 sections (Discord modal limit)
+
+    asyncio.run(_run())
+
+
+def test_patch_note_news_target_requires_news_channel(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path, news_channel_ids=())
+        bot = UpdateLoggerBot(cfg, MagicMock(), settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(1, [300]))
+        interaction.response.send_modal = AsyncMock()
+        await bot.handle_patch_note_command(interaction, target="news")
+
+        interaction.response.send_modal.assert_not_awaited()
+        assert "NEWS_CHANNEL_ID" in interaction.response.send_message.call_args.args[0]
+
+    asyncio.run(_run())
+
+
+def test_manual_patch_submit_rejects_empty_form(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        bot = UpdateLoggerBot(cfg, MagicMock(), settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(1, [300]))
+        await bot.handle_manual_patch_submit(
+            interaction,
+            target="update",
+            raw_title="",
+            sections=[("Фича", "  "), ("Баг", "")],
+        )
+
+        sent_text = interaction.response.send_message.call_args.args[0]
+        assert "пустой" in sent_text
+
+    asyncio.run(_run())
+
+
+def test_manual_patch_submit_shows_preview_without_touching_source(tmp_path: Path) -> None:
+    async def _run() -> None:
+        source = MagicMock()
+        source.source_name = "Google Sheets"
+        source.mark_tasks_released = AsyncMock()
+        cfg = _make_config(tmp_path)
+        bot = UpdateLoggerBot(cfg, source, settings=SettingsStore(cfg.settings_path))
+
+        interaction = _make_interaction(_make_member(42, [300]))
+        interaction.original_response = AsyncMock(return_value=MagicMock())
+        await bot.handle_manual_patch_submit(
+            interaction,
+            target="update",
+            raw_title="Hotfix 1.2",
+            sections=[("Фича", "New pets\n- Shiny prints."), ("Баг", "Fixed shop crash.")],
+        )
+
+        kwargs = interaction.response.send_message.call_args.kwargs
+        assert kwargs["ephemeral"] is True
+        description = kwargs["embeds"][0].description
+        assert description.startswith("# Hotfix 1.2")
+        assert "### • New pets" in description
+        assert "### • Shiny prints" in description
+        assert "## 🐛 Bug Fixes" in description
+        view = kwargs["view"]
+        assert isinstance(view, PreviewView)
+        assert view.mark_released is False
+        source.mark_tasks_released.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_manual_preview_publish_to_update_channel_does_not_mark_source() -> None:
+    async def _run() -> None:
+        batch = build_manual_batch("Hotfix", [("Баг", "Fixed crash")])
+        source = MagicMock()
+        source.source_name = "Google Sheets"
+        source.mark_tasks_released = AsyncMock()
+        bot = UpdateLoggerBot(_make_config(), source)
+
+        sent_message = MagicMock()
+        sent_message.id = 1
+        sent_message.jump_url = "https://discord.com/channels/100/200/1"
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 200
+        channel.is_news.return_value = False
+        channel.send = AsyncMock(return_value=sent_message)
+        bot.get_channel = MagicMock(return_value=channel)
+
+        view = PreviewView(bot=bot, batch=batch, author_id=42, mark_released=False)
+        interaction = _make_interaction(_make_member(42, [300]))
+        await view.publish_button.callback(interaction)
+
+        channel.send.assert_awaited_once()
+        source.mark_tasks_released.assert_not_awaited()
+        summary = interaction.followup.send.call_args.args[0]
+        assert sent_message.jump_url in summary
+        assert "Ручная запись" in summary
+
+    asyncio.run(_run())
+
+
+def test_manual_preview_publish_to_news_uses_greeting_and_banner(tmp_path: Path) -> None:
+    async def _run() -> None:
+        batch = build_manual_batch("Hotfix", [("Фича", "New pets")])
+        source = MagicMock()
+        source.source_name = "Google Sheets"
+        source.mark_tasks_released = AsyncMock()
+        cfg = _make_config(tmp_path, news_channel_ids=(500,))
+        settings = SettingsStore(cfg.settings_path)
+        settings.set_news_greeting("@everyone новый патч!")
+        settings.save_news_image(b"\x89PNG\r\n\x1a\nbanner", ".png")
+        bot = UpdateLoggerBot(cfg, source, settings=settings)
+
+        sent_message = MagicMock()
+        sent_message.id = 5
+        sent_message.jump_url = "https://discord.com/channels/100/500/5"
+        news_channel = MagicMock(spec=discord.TextChannel)
+        news_channel.id = 500
+        news_channel.is_news.return_value = False
+        news_channel.send = AsyncMock(return_value=sent_message)
+        bot.get_channel = MagicMock(return_value=news_channel)
+
+        view = PreviewView(bot=bot, batch=batch, author_id=42, target="news", mark_released=False)
+        interaction = _make_interaction(_make_member(42, [300]))
+        await view.publish_button.callback(interaction)
+
+        send_kwargs = news_channel.send.call_args.kwargs
+        assert send_kwargs["content"] == "@everyone новый патч!"
+        assert send_kwargs["embeds"][0].image.url == "attachment://news_image.png"
+        source.mark_tasks_released.assert_not_awaited()
+        assert sent_message.jump_url in interaction.followup.send.call_args.args[0]
 
     asyncio.run(_run())

@@ -9,6 +9,7 @@ services:
       SETTINGS_PATH: /app/data/settings.json
     volumes:
       - bot_data:/app/data
+      - ./credentials:/app/credentials:ro
     logging:
       driver: json-file
       options:

@@ -155,3 +155,19 @@ def test_build_embeds_raises_when_exceeding_6000_total_chars() -> None:
     batch = build_update_batch("Update 14.12", tasks)
     with pytest.raises(EmbedLimitError):
         build_embeds(batch, include_preview_footer=False)
+
+
+def test_build_manual_batch_groups_sections_and_has_no_tasks() -> None:
+    from bot.formatter import build_manual_batch
+
+    batch = build_manual_batch(
+        "Hotfix",
+        [(None, "Misc tweak"), ("Баг", "Fixed crash.\n\n• Fixed lag"), ("Фича", "New pets"), ("Баланс", " ")],
+    )
+    assert batch.tasks == ()
+    assert [(line.group_label, line.text) for line in batch.lines] == [
+        ("New", "New pets"),
+        ("Bug Fixes", "Fixed crash"),
+        ("Bug Fixes", "Fixed lag"),
+        ("Other", "Misc tweak"),
+    ]

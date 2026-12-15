@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
@@ -12,19 +12,23 @@ from discord import app_commands
 from .config import Config
 from .formatter import (
     EMBED_COLOR,
+    MANUAL_SECTIONS,
     EmbedLimitError,
     build_embeds,
+    build_manual_batch,
     build_update_batch,
     format_release_label,
     resolve_title,
 )
 from .models import UpdateBatch
-from .notion import NotionAPIError, NotionClient
 from .settings import ALLOWED_IMAGE_EXTENSIONS, SettingsStore, normalize_statuses
+from .source import DataSourceError, TaskSource
 
 logger = logging.getLogger(__name__)
 
 PREVIEW_TIMEOUT_SECONDS = 600.0  # 10 minutes
+MANUAL_MODAL_TIMEOUT_SECONDS = 900.0  # 15 minutes
+MAX_MANUAL_SECTION_CHARS = 4000  # Discord text input limit
 STATUS_SELECT_TIMEOUT_SECONDS = 300.0  # 5 minutes
 MAX_DISCORD_SELECT_OPTIONS = 25
 MAX_NEWS_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB
@@ -37,16 +41,18 @@ CONTENT_TYPE_TO_EXT: dict[str, str] = {
 }
 EMPTY_TASKS_MESSAGE = 'Нечего публиковать: в Notion нет готовых задач с полем "Для игроков"'
 
+PublishTarget = Literal["update", "news"]
+
 
 def _format_status_list(statuses: tuple[str, ...] | list[str]) -> str:
     return ", ".join(f"**{name}**" for name in statuses)
 
 
-def _format_empty_tasks_message(statuses: tuple[str, ...]) -> str:
-    if statuses == ("Готово",):
+def _format_empty_tasks_message(statuses: tuple[str, ...], source_name: str = "Google Sheets") -> str:
+    if statuses == ("Готово",) and source_name == "Notion":
         return EMPTY_TASKS_MESSAGE
     joined = ", ".join(statuses)
-    return f'Нечего публиковать: в Notion нет задач с полем "Для игроков" (статусы: {joined})'
+    return f'Нечего публиковать: в {source_name} нет задач с полем "Для игроков" (статусы: {joined})'
 
 
 def _has_allowed_role(interaction: discord.Interaction, allowed_role_ids: tuple[int, ...]) -> bool:
@@ -73,12 +79,17 @@ class PreviewView(discord.ui.View):
         bot: UpdateLoggerBot,
         batch: UpdateBatch,
         author_id: int,
+        target: PublishTarget = "update",
+        mark_released: bool = True,
         timeout: float = PREVIEW_TIMEOUT_SECONDS,
     ) -> None:
         super().__init__(timeout=timeout)
         self.bot = bot
         self.batch = batch
         self.author_id = author_id
+        self.target: PublishTarget = target
+        # Manual patch notes are not linked to table rows, so nothing is marked as released
+        self.mark_released = mark_released and bool(batch.tasks)
         self.preview_message: discord.WebhookMessage | None = None
         self._lock = asyncio.Lock()
         self._handled = False
@@ -127,6 +138,10 @@ class PreviewView(discord.ui.View):
             logger.warning("Could not disable preview buttons before publishing: %s", exc)
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)
+
+        if self.target == "news":
+            await self._publish_to_news_channels(interaction)
+            return
 
         # Resolve target channel (matching current guild when multiple UPDATE_CHANNEL_IDs are configured)
         channel_id = await self.bot.resolve_update_channel_id(interaction.guild_id)
@@ -192,7 +207,8 @@ class PreviewView(discord.ui.View):
             except discord.HTTPException as exc:
                 logger.error("Discord HTTP error sending update to channel %d: %s", channel_id, exc)
                 await interaction.followup.send(
-                    f"Не удалось отправить сообщение в Discord (HTTP {exc.status}). Задачи в Notion не изменены.",
+                    f"Не удалось отправить сообщение в Discord (HTTP {exc.status}). "
+                    f"Задачи в {self.bot.source.source_name} не изменены.",
                     ephemeral=True,
                 )
                 return
@@ -236,19 +252,8 @@ class PreviewView(discord.ui.View):
                         f"⚠️ Сообщение отправлено, но не удалось выполнить crosspost (Discord HTTP {exc.status})."
                     )
 
-            # Only after successful Discord send: mark Notion tasks as released
-            published_at = datetime.now(self.bot.config.timezone)
-            release_label = format_release_label(self.batch.title, published_at)
-            failures = await self.bot.notion.mark_tasks_released(self.batch.tasks, release_label)
-
-            updated_count = len(self.batch.tasks) - len(failures)
-            logger.info(
-                "Marked %d/%d Notion task(s) with release label %r (failed=%d).",
-                updated_count,
-                len(self.batch.tasks),
-                release_label,
-                len(failures),
-            )
+            # Only after successful Discord send: mark tasks as released in the data source
+            failures = await self._mark_released()
 
         # Build ephemeral summary
         summary_parts = [
@@ -257,12 +262,61 @@ class PreviewView(discord.ui.View):
         ]
         if crosspost_warning:
             summary_parts.append(crosspost_warning)
+        summary_parts.extend(self._release_summary(failures))
+
+        await interaction.followup.send("\n".join(summary_parts), ephemeral=True)
+
+    async def _mark_released(self) -> list[tuple[Any, DataSourceError]]:
+        if not self.mark_released:
+            return []
+        published_at = datetime.now(self.bot.config.timezone)
+        release_label = format_release_label(self.batch.title, published_at)
+        failures = await self.bot.source.mark_tasks_released(self.batch.tasks, release_label)
+        logger.info(
+            "Marked %d/%d %s task(s) with release label %r (failed=%d).",
+            len(self.batch.tasks) - len(failures),
+            len(self.batch.tasks),
+            self.bot.source.source_name,
+            release_label,
+            len(failures),
+        )
+        return failures
+
+    def _release_summary(self, failures: list[tuple[Any, DataSourceError]]) -> list[str]:
+        if not self.mark_released:
+            return [f"ℹ️ Ручная запись: {self.bot.source.source_name} не изменялся."]
         if failures:
             failed_ids = ", ".join(task.display_id for task, _ in failures)
-            summary_parts.append(
-                f"⚠️ Не удалось обновить поле «Релиз» в Notion для задач: {failed_ids}"
-            )
+            return [
+                f"⚠️ Не удалось обновить поле «Релиз» в {self.bot.source.source_name} для задач: {failed_ids}"
+            ]
+        return []
 
+    async def _publish_to_news_channels(self, interaction: discord.Interaction) -> None:
+        async with self.bot.publish_lock:
+            try:
+                sent_messages = await self.bot.publish_news_batch(self.batch)
+            except EmbedLimitError as exc:
+                logger.error("Failed to build news embeds: %s", exc)
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
+
+            if not sent_messages:
+                await interaction.followup.send(
+                    "Не удалось опубликовать ни в один канал новостей (NEWS_CHANNEL_ID). "
+                    "Проверьте права бота, подробности в логах.",
+                    ephemeral=True,
+                )
+                return
+
+            failures = await self._mark_released()
+
+        summary_parts = [
+            f"Опубликовано строк: **{len(self.batch.lines)}** "
+            f"в {len(sent_messages)}/{len(self.bot.config.news_channel_ids)} канал(ах) новостей.",
+            *(f"Ссылка на сообщение: {message.jump_url}" for message in sent_messages),
+            *self._release_summary(failures),
+        ]
         await interaction.followup.send("\n".join(summary_parts), ephemeral=True)
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
@@ -329,7 +383,7 @@ class StatusSelect(discord.ui.Select["StatusSelectView"]):
             for name in options[:MAX_DISCORD_SELECT_OPTIONS]
         ]
         super().__init__(
-            placeholder="Выберите один или несколько статусов Notion...",
+            placeholder="Выберите один или несколько статусов...",
             min_values=1,
             max_values=len(select_options),
             options=select_options,
@@ -403,19 +457,74 @@ class StatusSelectView(discord.ui.View):
                 pass
 
 
+class ManualPatchModal(discord.ui.Modal):
+    """Form for writing a patch note by hand (one bullet per line in each section)."""
+
+    def __init__(
+        self,
+        *,
+        bot: UpdateLoggerBot,
+        target: PublishTarget,
+        default_title: str,
+        timeout: float = MANUAL_MODAL_TIMEOUT_SECONDS,
+    ) -> None:
+        super().__init__(title="Ручной патч-лог", timeout=timeout)
+        self.bot = bot
+        self.target: PublishTarget = target
+        self.title_input: discord.ui.TextInput[ManualPatchModal] = discord.ui.TextInput(
+            label="Заголовок",
+            default=default_title,
+            placeholder=default_title,
+            required=False,
+            max_length=256,
+        )
+        self.add_item(self.title_input)
+
+        self.section_inputs: list[tuple[str | None, discord.ui.TextInput[ManualPatchModal]]] = []
+        for task_type, label, placeholder in MANUAL_SECTIONS:
+            text_input: discord.ui.TextInput[ManualPatchModal] = discord.ui.TextInput(
+                label=label,
+                placeholder=placeholder,
+                style=discord.TextStyle.paragraph,
+                required=False,
+                max_length=MAX_MANUAL_SECTION_CHARS,
+            )
+            self.add_item(text_input)
+            self.section_inputs.append((task_type, text_input))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.bot.handle_manual_patch_submit(
+            interaction,
+            target=self.target,
+            raw_title=self.title_input.value,
+            sections=[(task_type, text_input.value) for task_type, text_input in self.section_inputs],
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.exception("Error while handling manual patch note form: %s", error)
+        message = "Не удалось обработать патч-лог. Подробности в логах."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
 class UpdateLoggerBot(discord.Client):
-    """Discord bot that publishes PRINT YOUR ANIMAL update logs from Notion."""
+    """Discord bot that publishes PRINT YOUR ANIMAL update logs and automated news."""
 
     def __init__(
         self,
         config: Config,
-        notion: NotionClient,
+        source: TaskSource,
         settings: SettingsStore | None = None,
     ) -> None:
         intents = discord.Intents.default()
         super().__init__(intents=intents)
         self.config = config
-        self.notion = notion
+        self.source = source
         self.settings = settings or SettingsStore(config.settings_path)
         self.publish_lock = asyncio.Lock()
         self._skip_autopost_page_ids: set[str] = set()
@@ -428,7 +537,7 @@ class UpdateLoggerBot(discord.Client):
 
         @self.tree.command(
             name="update",
-            description="Собрать и опубликовать апдейт-лог из Notion",
+            description="Собрать и опубликовать апдейт-лог из таблицы",
             guilds=guilds,
         )
         @app_commands.describe(
@@ -441,8 +550,34 @@ class UpdateLoggerBot(discord.Client):
             await self.handle_update_command(interaction, title)
 
         @self.tree.command(
+            name="patch_note",
+            description="Вручную написать патч-лог (без таблицы) и опубликовать с предпросмотром",
+            guilds=guilds,
+        )
+        @app_commands.describe(
+            target="Куда опубликовать (по умолчанию — канал апдейтов)",
+        )
+        @app_commands.choices(
+            target=[
+                app_commands.Choice(name="Канал апдейтов (UPDATE_CHANNEL_ID)", value="update"),
+                app_commands.Choice(
+                    name="Канал новостей (NEWS_CHANNEL_ID, с приветствием и баннером)",
+                    value="news",
+                ),
+            ]
+        )
+        async def patch_note_command(
+            interaction: discord.Interaction,
+            target: app_commands.Choice[str] | None = None,
+        ) -> None:
+            await self.handle_patch_note_command(
+                interaction,
+                target="news" if target is not None and target.value == "news" else "update",
+            )
+
+        @self.tree.command(
             name="statuses",
-            description="Настроить статусы Notion, из которых бот берёт задачи",
+            description="Настроить статусы, из которых бот берёт задачи",
             guilds=guilds,
         )
         @app_commands.describe(
@@ -512,10 +647,11 @@ class UpdateLoggerBot(discord.Client):
         if self.config.news_channel_ids:
             self._news_poll_task = asyncio.create_task(
                 self._news_poll_loop(),
-                name="notion-news-poller",
+                name="news-poller",
             )
             logger.info(
-                "Started automatic Notion news poller for channel(s) %s (interval=%ds).",
+                "Started automatic %s news poller for channel(s) %s (interval=%ds).",
+                self.source.source_name,
                 ", ".join(str(cid) for cid in self.config.news_channel_ids),
                 self.config.news_poll_interval_seconds,
             )
@@ -525,9 +661,10 @@ class UpdateLoggerBot(discord.Client):
     async def on_ready(self) -> None:
         assert self.user is not None
         logger.info(
-            "Bot started as %s (id=%d) | guilds=%s | update_channels=%s | news_channels=%s | timezone=%s | statuses=%s",
+            "Bot started as %s (id=%d) | source=%s | guilds=%s | update_channels=%s | news_channels=%s | timezone=%s | statuses=%s",
             self.user,
             self.user.id,
+            self.source.source_name,
             ",".join(str(gid) for gid in self.config.guild_ids),
             ",".join(str(cid) for cid in self.config.update_channel_ids),
             ",".join(str(cid) for cid in self.config.news_channel_ids) or "disabled",
@@ -554,14 +691,14 @@ class UpdateLoggerBot(discord.Client):
         return self.config.update_channel_ids[0]
 
     async def close(self) -> None:
-        logger.info("Shutting down bot and closing Notion HTTP client.")
+        logger.info("Shutting down bot and closing %s HTTP client.", self.source.source_name)
         if self._news_poll_task is not None and not self._news_poll_task.done():
             self._news_poll_task.cancel()
             try:
                 await self._news_poll_task
             except asyncio.CancelledError:
                 pass
-        await self.notion.aclose()
+        await self.source.aclose()
         await super().close()
 
     async def _resolve_messageable_channel(
@@ -595,11 +732,11 @@ class UpdateLoggerBot(discord.Client):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Unexpected error during automatic Notion news poll.")
+                logger.exception("Unexpected error during automatic %s news poll.", self.source.source_name)
             await asyncio.sleep(self.config.news_poll_interval_seconds)
 
     async def poll_and_publish_news_once(self) -> bool:
-        """Poll Notion once and automatically publish matching tasks to all NEWS_CHANNEL_IDs."""
+        """Poll the data source once and automatically publish matching tasks to all NEWS_CHANNEL_IDs."""
         channel_ids = self.config.news_channel_ids
         if not channel_ids:
             return False
@@ -611,9 +748,9 @@ class UpdateLoggerBot(discord.Client):
         async with self.publish_lock:
             active_statuses = self.settings.get_statuses()
             try:
-                tasks = await self.notion.fetch_pending_tasks(allowed_statuses=active_statuses)
-            except NotionAPIError as exc:
-                logger.error("Automatic news poll failed to query Notion: %s", exc)
+                tasks = await self.source.fetch_pending_tasks(allowed_statuses=active_statuses)
+            except DataSourceError as exc:
+                logger.error("Automatic news poll failed to query %s: %s", self.source.source_name, exc)
                 return False
 
             eligible_tasks = [
@@ -628,110 +765,119 @@ class UpdateLoggerBot(discord.Client):
             if not batch.lines:
                 return False
 
-            image_path = self.settings.get_news_image_path()
-            image_url = f"attachment://{image_path.name}" if image_path is not None else None
             try:
-                public_embeds = build_embeds(
-                    batch,
-                    include_preview_footer=False,
-                    image_url=image_url,
-                )
+                sent_messages = await self.publish_news_batch(batch)
             except EmbedLimitError as exc:
                 logger.error("Auto-post embeds exceed Discord limits: %s", exc)
                 return False
-
-            published_channels = 0
-            for channel_id in channel_ids:
-                channel = await self._resolve_messageable_channel(channel_id)
-                if channel is None:
-                    continue
-
-                send_kwargs: dict[str, Any] = {
-                    "embeds": public_embeds,
-                    "allowed_mentions": discord.AllowedMentions(
-                        everyone=True,
-                        roles=True,
-                        users=True,
-                    ),
-                }
-                if news_settings.greeting:
-                    send_kwargs["content"] = news_settings.greeting
-                if image_path is not None:
-                    send_kwargs["file"] = discord.File(image_path, filename=image_path.name)
-
-                try:
-                    sent_message = await channel.send(**send_kwargs)
-                except discord.Forbidden:
-                    logger.error(
-                        "Missing permissions to send auto-news in channel %d "
-                        "(check Send Messages / Embed Links / Attach Files).",
-                        channel_id,
-                    )
-                    continue
-                except discord.HTTPException as exc:
-                    logger.error(
-                        "Discord HTTP error auto-posting news to channel %d: %s",
-                        channel_id,
-                        exc,
-                    )
-                    continue
-
-                published_channels += 1
-                logger.info(
-                    "Auto-published news %r to channel %d (message_id=%d, lines=%d, tasks=%d, greeting=%s, image=%s).",
-                    batch.title,
-                    channel_id,
-                    sent_message.id,
-                    len(batch.lines),
-                    len(batch.tasks),
-                    bool(news_settings.greeting),
-                    image_path.name if image_path else "none",
-                )
-
-                if isinstance(channel, discord.TextChannel) and channel.is_news():
-                    try:
-                        await sent_message.publish()
-                        logger.info(
-                            "Crossposted auto-news message %d in announcement channel %d.",
-                            sent_message.id,
-                            channel_id,
-                        )
-                    except (discord.Forbidden, discord.HTTPException) as exc:
-                        logger.warning(
-                            "Could not crosspost auto-news message %d in channel %d: %s",
-                            sent_message.id,
-                            channel_id,
-                            exc,
-                        )
+            published_channels = len(sent_messages)
 
             if published_channels == 0:
-                logger.error("Auto-post failed for all configured NEWS_CHANNEL_IDs; Notion not updated.")
+                logger.error(
+                    "Auto-post failed for all configured NEWS_CHANNEL_IDs; %s not updated.",
+                    self.source.source_name,
+                )
                 return False
 
             published_at = datetime.now(self.config.timezone)
             release_label = format_release_label(batch.title, published_at)
-            failures = await self.notion.mark_tasks_released(batch.tasks, release_label)
+            failures = await self.source.mark_tasks_released(batch.tasks, release_label)
             if failures:
                 failed_ids = []
                 for failed_task, _ in failures:
                     self._skip_autopost_page_ids.add(failed_task.page_id)
                     failed_ids.append(failed_task.display_id)
                 logger.error(
-                    "Auto-post published to %d/%d channel(s) but failed to update Notion 'Релиз' for: %s. "
-                    "Skipping those pages until bot restart to prevent duplicate posts.",
+                    "Auto-post published to %d/%d channel(s) but failed to update %s 'Релиз' for: %s. "
+                    "Skipping those rows until bot restart to prevent duplicate posts.",
                     published_channels,
                     len(channel_ids),
+                    self.source.source_name,
                     ", ".join(failed_ids),
                 )
             else:
                 logger.info(
-                    "Auto-post marked %d Notion task(s) with release label %r (published to %d/%d channel(s)).",
+                    "Auto-post marked %d %s task(s) with release label %r (published to %d/%d channel(s)).",
                     len(batch.tasks),
+                    self.source.source_name,
                     release_label,
                     published_channels,
                     len(channel_ids),
                 )
             return True
+
+    async def publish_news_batch(self, batch: UpdateBatch) -> list[discord.Message]:
+        """Send a batch to every NEWS_CHANNEL_ID with the saved greeting and banner.
+
+        Caller must hold publish_lock. Raises EmbedLimitError if the batch does not fit Discord limits.
+        Returns the successfully sent messages (one per channel).
+        """
+        news_settings = self.settings.get_news_settings()
+        image_path = self.settings.get_news_image_path()
+        image_url = f"attachment://{image_path.name}" if image_path is not None else None
+        public_embeds = build_embeds(batch, include_preview_footer=False, image_url=image_url)
+
+        sent_messages: list[discord.Message] = []
+        for channel_id in self.config.news_channel_ids:
+            channel = await self._resolve_messageable_channel(channel_id)
+            if channel is None:
+                continue
+
+            send_kwargs: dict[str, Any] = {
+                "embeds": public_embeds,
+                "allowed_mentions": discord.AllowedMentions(
+                    everyone=True,
+                    roles=True,
+                    users=True,
+                ),
+            }
+            if news_settings.greeting:
+                send_kwargs["content"] = news_settings.greeting
+            if image_path is not None:
+                send_kwargs["file"] = discord.File(image_path, filename=image_path.name)
+
+            try:
+                sent_message = await channel.send(**send_kwargs)
+            except discord.Forbidden:
+                logger.error(
+                    "Missing permissions to send news in channel %d "
+                    "(check Send Messages / Embed Links / Attach Files).",
+                    channel_id,
+                )
+                continue
+            except discord.HTTPException as exc:
+                logger.error("Discord HTTP error posting news to channel %d: %s", channel_id, exc)
+                continue
+
+            sent_messages.append(sent_message)
+            logger.info(
+                "Published news %r to channel %d (message_id=%d, lines=%d, tasks=%d, greeting=%s, image=%s).",
+                batch.title,
+                channel_id,
+                sent_message.id,
+                len(batch.lines),
+                len(batch.tasks),
+                bool(news_settings.greeting),
+                image_path.name if image_path else "none",
+            )
+
+            if isinstance(channel, discord.TextChannel) and channel.is_news():
+                try:
+                    await sent_message.publish()
+                    logger.info(
+                        "Crossposted news message %d in announcement channel %d.",
+                        sent_message.id,
+                        channel_id,
+                    )
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    logger.warning(
+                        "Could not crosspost news message %d in channel %d: %s",
+                        sent_message.id,
+                        channel_id,
+                        exc,
+                    )
+
+        return sent_messages
 
     async def handle_update_command(
         self,
@@ -770,16 +916,19 @@ class UpdateLoggerBot(discord.Client):
 
         active_statuses = self.settings.get_statuses()
         try:
-            tasks = await self.notion.fetch_pending_tasks(allowed_statuses=active_statuses)
-        except NotionAPIError as exc:
-            logger.error("Notion query failed during /update: %s", exc)
+            tasks = await self.source.fetch_pending_tasks(allowed_statuses=active_statuses)
+        except DataSourceError as exc:
+            logger.error("%s query failed during /update: %s", self.source.source_name, exc)
             await interaction.followup.send(exc.user_message(), ephemeral=True)
             return
 
         batch = build_update_batch(resolved_title, tasks)
         if not batch.lines:
             logger.info("/update found no publishable tasks (statuses=%s).", ", ".join(active_statuses))
-            await interaction.followup.send(_format_empty_tasks_message(active_statuses), ephemeral=True)
+            await interaction.followup.send(
+                _format_empty_tasks_message(active_statuses, self.source.source_name),
+                ephemeral=True,
+            )
             return
 
         try:
@@ -809,6 +958,115 @@ class UpdateLoggerBot(discord.Client):
             len(batch.lines),
             len(batch.tasks),
             len(preview_embeds),
+        )
+
+    async def handle_patch_note_command(
+        self,
+        interaction: discord.Interaction,
+        *,
+        target: PublishTarget = "update",
+    ) -> None:
+        logger.info(
+            "/patch_note invoked by %s (%d) with target=%s",
+            interaction.user,
+            interaction.user.id,
+            target,
+        )
+
+        if not _has_allowed_role(interaction, self.config.allowed_role_ids):
+            logger.warning(
+                "Access denied for /patch_note: user %s (%d) has roles [%s], required one of [%s].",
+                interaction.user,
+                interaction.user.id,
+                _format_user_role_ids(interaction),
+                ", ".join(str(rid) for rid in self.config.allowed_role_ids),
+            )
+            await interaction.response.send_message(
+                "У вас нет прав для использования этой команды.",
+                ephemeral=True,
+            )
+            return
+
+        if target == "news" and not self.config.news_channel_ids:
+            await interaction.response.send_message(
+                "⚠️ `NEWS_CHANNEL_ID` не задан в `.env` — публиковать в канал новостей некуда.",
+                ephemeral=True,
+            )
+            return
+
+        default_title = resolve_title(None, datetime.now(self.config.timezone))
+        await interaction.response.send_modal(
+            ManualPatchModal(bot=self, target=target, default_title=default_title)
+        )
+
+    async def handle_manual_patch_submit(
+        self,
+        interaction: discord.Interaction,
+        *,
+        target: PublishTarget,
+        raw_title: str | None,
+        sections: list[tuple[str | None, str]],
+    ) -> None:
+        try:
+            title = resolve_title(raw_title, datetime.now(self.config.timezone))
+        except EmbedLimitError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+
+        batch = build_manual_batch(title, sections)
+        if not batch.lines:
+            await interaction.response.send_message(
+                "Патч-лог пустой: заполните хотя бы один раздел (каждая строка — отдельный пункт).",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            preview_embeds = build_embeds(batch, include_preview_footer=False)
+        except EmbedLimitError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+
+        if target == "news":
+            news_settings = self.settings.get_news_settings()
+            image_path = self.settings.get_news_image_path()
+            extras = []
+            if news_settings.greeting:
+                extras.append("приветствие")
+            if image_path is not None:
+                extras.append("фото-баннер")
+            where = "в канал(ы) новостей" + (f" (+ {', '.join(extras)})" if extras else "")
+        else:
+            where = "в канал апдейтов"
+
+        view = PreviewView(
+            bot=self,
+            batch=batch,
+            author_id=interaction.user.id,
+            target=target,
+            mark_released=False,
+        )
+        await interaction.response.send_message(
+            content=(
+                f"📝 Предпросмотр ручного патч-лога — будет опубликован {where}. "
+                f"{self.source.source_name} не изменяется."
+            ),
+            embeds=preview_embeds,
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        try:
+            view.preview_message = await interaction.original_response()
+        except discord.HTTPException as exc:
+            logger.debug("Could not fetch manual preview message: %s", exc)
+        logger.info(
+            "Shown manual patch preview %r to %s (%d): %d line(s), target=%s.",
+            batch.title,
+            interaction.user,
+            interaction.user.id,
+            len(batch.lines),
+            target,
         )
 
     async def handle_statuses_command(
@@ -863,30 +1121,41 @@ class UpdateLoggerBot(discord.Client):
 
             lines = [f"✅ Статусы для `/update` обновлены: {_format_status_list(saved)}."]
             try:
-                available = await self.notion.fetch_available_statuses()
-            except NotionAPIError as exc:
-                logger.warning("Could not validate statuses against Notion schema: %s", exc)
+                available = await self.source.fetch_available_statuses()
+            except DataSourceError as exc:
+                logger.warning(
+                    "Could not validate statuses against %s: %s",
+                    self.source.source_name,
+                    exc,
+                )
                 available = []
 
             if available:
-                available_set = set(available)
-                unknown = [name for name in saved if name not in available_set]
+                available_fold = {name.casefold() for name in available}
+                unknown = [name for name in saved if name.casefold() not in available_fold]
                 if unknown:
                     lines.append(
-                        f"⚠️ В колонке «Статус» Notion сейчас нет значений: {_format_status_list(unknown)}."
+                        f"⚠️ В колонке «Статус» {self.source.source_name} сейчас нет значений: "
+                        f"{_format_status_list(unknown)}."
                     )
-                    lines.append(f"Доступные статусы в Notion: {_format_status_list(available)}.")
+                    lines.append(
+                        f"Доступные статусы в {self.source.source_name}: {_format_status_list(available)}."
+                    )
 
             await interaction.followup.send("\n".join(lines), ephemeral=True)
             return
 
         # Interactive select menu mode
         current = self.settings.get_statuses()
-        available_error: NotionAPIError | None = None
+        available_error: DataSourceError | None = None
         try:
-            available = await self.notion.fetch_available_statuses()
-        except NotionAPIError as exc:
-            logger.warning("Could not fetch Notion status options for /statuses: %s", exc)
+            available = await self.source.fetch_available_statuses()
+        except DataSourceError as exc:
+            logger.warning(
+                "Could not fetch %s status options for /statuses: %s",
+                self.source.source_name,
+                exc,
+            )
             available = []
             available_error = exc
 
@@ -898,14 +1167,15 @@ class UpdateLoggerBot(discord.Client):
                 author_id=interaction.user.id,
             )
             lines = [
-                f"Текущие статусы для `/update`: {_format_status_list(current)}.",
-                "Выберите в меню ниже статусы Notion, из которых бот должен брать задачи:",
+                f"Текущие статусы ({self.source.source_name}): {_format_status_list(current)}.",
+                "Выберите в меню ниже статусы, из которых бот должен брать задачи:",
             ]
-            missing_current = [name for name in current if name not in set(available)]
+            available_fold = {name.casefold() for name in available}
+            missing_current = [name for name in current if name.casefold() not in available_fold]
             if missing_current:
                 lines.append(
-                    f"⚠️ Статусы {_format_status_list(missing_current)} не найдены в колонке «Статус» Notion — "
-                    "выберите актуальные варианты из списка."
+                    f"⚠️ Статусы {_format_status_list(missing_current)} не найдены в колонке «Статус» "
+                    f"{self.source.source_name} — выберите актуальные варианты из списка."
                 )
             msg = await interaction.followup.send(
                 "\n".join(lines),
@@ -916,12 +1186,15 @@ class UpdateLoggerBot(discord.Client):
             view.message = msg
             return
 
-        fallback_lines = [f"Текущие статусы для `/update`: {_format_status_list(current)}."]
+        fallback_lines = [f"Текущие статусы ({self.source.source_name}): {_format_status_list(current)}."]
         if available_error is not None:
-            fallback_lines.append(f"⚠️ Не удалось загрузить список статусов из Notion: {available_error.user_message()}")
+            fallback_lines.append(
+                f"⚠️ Не удалось загрузить список статусов из {self.source.source_name}: "
+                f"{available_error.user_message()}"
+            )
         elif len(available) > MAX_DISCORD_SELECT_OPTIONS:
             fallback_lines.append(
-                f"В Notion более {MAX_DISCORD_SELECT_OPTIONS} статусов (лимит меню Discord)."
+                f"В {self.source.source_name} более {MAX_DISCORD_SELECT_OPTIONS} статусов (лимит меню Discord)."
             )
         fallback_lines.append(
             "Чтобы изменить вручную, выполните: `/statuses statuses:На проверке, Готово`"
@@ -1036,7 +1309,8 @@ class UpdateLoggerBot(discord.Client):
             else "⚠️ `NEWS_CHANNEL_ID` не задан в `.env` — автопостинг отключён."
         )
         state_line = f"Автопостинг: **{'включён' if news_settings.enabled else 'на паузе'}**"
-        statuses_line = f"Статусы Notion: {_format_status_list(active_statuses)}"
+        source_line = f"Источник данных: **{self.source.source_name}**"
+        statuses_line = f"Активные статусы: {_format_status_list(active_statuses)}"
         greeting_line = (
             f"Приветствие над embed:\n> {news_settings.greeting.replace(chr(10), chr(10) + '> ')}"
             if news_settings.greeting
@@ -1049,7 +1323,7 @@ class UpdateLoggerBot(discord.Client):
         )
 
         content_text = "\n".join(
-            [header, channel_line, state_line, statuses_line, greeting_line, image_line]
+            [header, source_line, channel_line, state_line, statuses_line, greeting_line, image_line]
         )
 
         sample_title = resolve_title(None, datetime.now(self.config.timezone))
