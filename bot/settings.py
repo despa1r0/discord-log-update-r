@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ALLOWED_STATUSES: tuple[str, ...] = ("На проверке", "Готово")
 DEFAULT_TIMEZONE = "Europe/Warsaw"
+# Status given to rows created by player /bug reports (change per server with /setup bugs)
+DEFAULT_BUG_STATUS = "Новый"
+MAX_STATUS_LENGTH = 100
 ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 MAX_GREETING_LENGTH = 1900
 NEWS_IMAGE_STEM = "news_image"
@@ -34,6 +37,8 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     greeting          TEXT,
     image_filename    TEXT,
     timezone          TEXT NOT NULL,
+    bug_channel_id    INTEGER,
+    bug_status        TEXT,
     created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 )
@@ -51,7 +56,15 @@ _UPDATABLE_COLUMNS = frozenset(
         "greeting",
         "image_filename",
         "timezone",
+        "bug_channel_id",
+        "bug_status",
     }
+)
+
+# Columns added after the first multi-server release: (name, SQL type)
+_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("bug_channel_id", "INTEGER"),
+    ("bug_status", "TEXT"),
 )
 
 
@@ -95,6 +108,15 @@ def validate_timezone(name: str) -> str:
     return cleaned
 
 
+def normalize_bug_status(status: str) -> str:
+    cleaned = status.strip()
+    if not cleaned:
+        raise ValueError("Статус не может быть пустым.")
+    if len(cleaned) > MAX_STATUS_LENGTH:
+        raise ValueError(f"Статус слишком длинный (максимум {MAX_STATUS_LENGTH} симв.).")
+    return cleaned
+
+
 @dataclass(frozen=True, slots=True)
 class GuildSettings:
     """All per-server (guild) configuration of the bot."""
@@ -110,6 +132,9 @@ class GuildSettings:
     greeting: str | None = None
     image_filename: str | None = None
     timezone_name: str = DEFAULT_TIMEZONE
+    # Channel where players may use /bug; None means bug reports are off
+    bug_channel_id: int | None = None
+    bug_status: str = DEFAULT_BUG_STATUS
     # Not persisted: absolute path of the banner if the file exists
     image_path: Path | None = field(default=None, compare=False)
 
@@ -127,6 +152,10 @@ class GuildSettings:
     @property
     def news_ready(self) -> bool:
         return self.news_enabled and self.news_channel_id is not None and self.has_sheet
+
+    @property
+    def bugs_ready(self) -> bool:
+        return self.bug_channel_id is not None and self.has_sheet
 
 
 class GuildSettingsStore:
@@ -148,6 +177,11 @@ class GuildSettingsStore:
         with self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(_SCHEMA)
+            existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(guild_settings)")}
+            for column, sql_type in _ADDED_COLUMNS:
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE guild_settings ADD COLUMN {column} {sql_type}")
+                    logger.info("Database migrated: added column guild_settings.%s.", column)
 
     @property
     def db_path(self) -> Path:
@@ -202,6 +236,8 @@ class GuildSettingsStore:
             values["news_enabled"] = 1 if values["news_enabled"] else 0
         if "timezone" in values:
             values["timezone"] = validate_timezone(values["timezone"])
+        if values.get("bug_status") is not None:
+            values["bug_status"] = normalize_bug_status(values["bug_status"])
 
         gid = int(guild_id)
         with self._lock, self._conn:
@@ -313,6 +349,8 @@ class GuildSettingsStore:
             greeting=row["greeting"],
             image_filename=image_filename,
             timezone_name=row["timezone"] or self._default_timezone,
+            bug_channel_id=row["bug_channel_id"],
+            bug_status=row["bug_status"] or DEFAULT_BUG_STATUS,
             image_path=image_path,
         )
 

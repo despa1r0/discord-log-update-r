@@ -42,4 +42,15 @@ class TaskSource(Protocol):
         release_label: str,
     ) -> list[tuple[Task, DataSourceError]]: ...
 
+    async def append_task(
+        self,
+        *,
+        title: str,
+        details: str,
+        reporter: str,
+        status: str,
+        task_type: str,
+        updated_at: str,
+    ) -> str: ...
+
     async def aclose(self) -> None: ...

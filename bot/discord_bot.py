@@ -21,6 +21,7 @@ from .formatter import (
     build_update_batch,
     format_release_label,
     resolve_title,
+    split_update_batches,
 )
 from .models import Task, UpdateBatch
 from .settings import (
@@ -50,6 +51,11 @@ CONTENT_TYPE_TO_EXT: dict[str, str] = {
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
+# /bug: one report per player per this many seconds, per server
+BUG_COOLDOWN_SECONDS = 120.0
+MAX_BUG_TITLE_CHARS = 100
+MAX_BUG_DETAILS_CHARS = 1000
+BUG_TASK_TYPE = "Баг"
 NO_ACCESS_MESSAGE = "У вас нет прав для использования этой команды."
 GUILD_ONLY_MESSAGE = "Эта команда работает только на сервере."
 
@@ -505,6 +511,47 @@ class ManualPatchModal(discord.ui.Modal):
             pass
 
 
+class BugReportModal(discord.ui.Modal):
+    """Form a player fills in with /bug; the report becomes a new row in the server's task sheet."""
+
+    def __init__(self, *, bot: UpdateLoggerBot, timeout: float = MANUAL_MODAL_TIMEOUT_SECONDS) -> None:
+        super().__init__(title="Сообщить о баге", timeout=timeout)
+        self.bot = bot
+        self.title_input: discord.ui.TextInput[BugReportModal] = discord.ui.TextInput(
+            label="Что случилось?",
+            placeholder="Коротко: например, «Пэт пропал после ребирфа»",
+            required=True,
+            max_length=MAX_BUG_TITLE_CHARS,
+        )
+        self.details_input: discord.ui.TextInput[BugReportModal] = discord.ui.TextInput(
+            label="Подробнее (необязательно)",
+            placeholder="Как повторить, где в игре, телефон или ПК",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=MAX_BUG_DETAILS_CHARS,
+        )
+        self.add_item(self.title_input)
+        self.add_item(self.details_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.bot.handle_bug_submit(
+            interaction,
+            title=self.title_input.value,
+            details=self.details_input.value or "",
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.exception("Error while handling bug report form: %s", error)
+        message = "Не удалось отправить репорт. Попробуйте позже."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
 class UpdateLoggerBot(discord.Client):
     """Multi-server Discord bot that publishes update logs and automated news from Google Sheets."""
 
@@ -522,6 +569,8 @@ class UpdateLoggerBot(discord.Client):
         self._guild_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._skip_autopost: defaultdict[int, set[str]] = defaultdict(set)
         self._poll_paused_until: dict[int, float] = {}
+        # (guild_id, user_id) -> monotonic time of the last accepted /bug report
+        self._bug_last_report: dict[tuple[int, int], float] = {}
         self._news_poll_task: asyncio.Task[None] | None = None
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
@@ -672,6 +721,11 @@ class UpdateLoggerBot(discord.Client):
                 enabled=enabled,
             )
 
+        @tree.command(name="bug", description="Сообщить разработчикам о баге в игре")
+        @app_commands.guild_only()
+        async def bug_command(interaction: discord.Interaction) -> None:
+            await self.handle_bug_command(interaction)
+
         setup = app_commands.Group(
             name="setup",
             description="Настройка бота на этом сервере (для администраторов)",
@@ -730,6 +784,20 @@ class UpdateLoggerBot(discord.Client):
         @app_commands.describe(timezone="IANA-таймзона, например Europe/Warsaw или America/New_York")
         async def setup_timezone(interaction: discord.Interaction, timezone: str) -> None:
             await self.handle_setup_timezone(interaction, timezone)
+
+        @setup.command(name="bugs", description="Приём баг-репортов от игроков через /bug")
+        @app_commands.describe(
+            channel="Канал, в котором игроки могут писать /bug",
+            status="Статус новых строк в таблице (по умолчанию «Новый»)",
+            disable="Выключить приём баг-репортов",
+        )
+        async def setup_bugs(
+            interaction: discord.Interaction,
+            channel: discord.TextChannel | None = None,
+            status: str | None = None,
+            disable: bool | None = None,
+        ) -> None:
+            await self.handle_setup_bugs(interaction, channel=channel, status=status, disable=bool(disable))
 
         tree.add_command(setup)
 
@@ -822,6 +890,8 @@ class UpdateLoggerBot(discord.Client):
         self._skip_autopost.pop(guild.id, None)
         self._poll_paused_until.pop(guild.id, None)
         self._guild_locks.pop(guild.id, None)
+        for key in [key for key in self._bug_last_report if key[0] == guild.id]:
+            del self._bug_last_report[key]
 
     async def close(self) -> None:
         logger.info("Shutting down bot.")
@@ -984,39 +1054,55 @@ class UpdateLoggerBot(discord.Client):
             if not eligible_tasks:
                 return False
 
-            batch = build_update_batch(resolve_title(None, datetime.now(settings.timezone)), eligible_tasks)
-            if not batch.lines:
-                return False
-
-            try:
-                sent_messages = await self.publish_news_batch(settings, batch)
-            except EmbedLimitError as exc:
-                logger.error("Guild %d: auto-post embeds exceed Discord limits: %s", guild_id, exc)
-                return False
-
-            if not sent_messages:
-                logger.error("Guild %d: auto-post failed; spreadsheet not updated.", guild_id)
-                return False
-
-            release_label = format_release_label(batch.title, datetime.now(settings.timezone))
-            failures = await source.mark_tasks_released(batch.tasks, release_label)
-            if failures:
-                for failed_task, _ in failures:
-                    skip.add(failed_task.page_id)
+            image_path = settings.image_path
+            batches, oversized = split_update_batches(
+                resolve_title(None, datetime.now(settings.timezone)),
+                eligible_tasks,
+                image_url=f"attachment://{image_path.name}" if image_path is not None else None,
+            )
+            for task in oversized:
+                skip.add(task.page_id)
+            if oversized:
                 logger.error(
-                    "Guild %d: published but failed to update 'Релиз' for %s; "
-                    "skipping those rows until restart to prevent duplicates.",
+                    "Guild %d: note of %s is too long for one Discord message; skipped until restart.",
                     guild_id,
-                    ", ".join(task.display_id for task, _ in failures),
+                    ", ".join(task.display_id for task in oversized),
                 )
-            else:
-                logger.info(
-                    "Guild %d: auto-posted %d task(s) with release label %r.",
-                    guild_id,
-                    len(batch.tasks),
-                    release_label,
-                )
-            return True
+            if not batches:
+                return False
+
+            published_any = False
+            for batch in batches:
+                try:
+                    sent_messages = await self.publish_news_batch(settings, batch)
+                except EmbedLimitError as exc:
+                    logger.error("Guild %d: auto-post embeds exceed Discord limits: %s", guild_id, exc)
+                    break
+
+                if not sent_messages:
+                    logger.error("Guild %d: auto-post failed; spreadsheet not updated.", guild_id)
+                    break
+                published_any = True
+
+                release_label = format_release_label(batch.title, datetime.now(settings.timezone))
+                failures = await source.mark_tasks_released(batch.tasks, release_label)
+                if failures:
+                    for failed_task, _ in failures:
+                        skip.add(failed_task.page_id)
+                    logger.error(
+                        "Guild %d: published but failed to update 'Релиз' for %s; "
+                        "skipping those rows until restart to prevent duplicates.",
+                        guild_id,
+                        ", ".join(task.display_id for task, _ in failures),
+                    )
+                else:
+                    logger.info(
+                        "Guild %d: auto-posted %d task(s) with release label %r.",
+                        guild_id,
+                        len(batch.tasks),
+                        release_label,
+                    )
+            return published_any
 
     async def publish_news_batch(self, settings: GuildSettings, batch: UpdateBatch) -> list[discord.Message]:
         """Send a batch to the guild's news channel with its greeting and banner.
@@ -1453,6 +1539,11 @@ class UpdateLoggerBot(discord.Client):
             f"Часовой пояс: `{settings.timezone_name}`",
             f"Статусы: {_format_status_list(settings.statuses)}",
             f"Автопостинг: **{'включён' if settings.news_enabled else 'на паузе'}**",
+            (
+                f"Баг-репорты (/bug): {channel(settings.bug_channel_id)}, статус **{settings.bug_status}**"
+                if settings.bug_channel_id is not None
+                else "Баг-репорты (/bug): *выключены* (`/setup bugs`)"
+            ),
             "",
             *(f"{'✅' if done else '⬜'} {label}" for label, done in checklist),
         ]
@@ -1625,4 +1716,148 @@ class UpdateLoggerBot(discord.Client):
         await interaction.response.send_message(
             f"✅ Часовой пояс: `{updated.timezone_name}` (сейчас там {now}).",
             ephemeral=True,
+        )
+
+    # --- /bug ---------------------------------------------------------------------------------
+
+    def _bug_cooldown_left(self, guild_id: int, user_id: int) -> float:
+        last = self._bug_last_report.get((guild_id, user_id))
+        if last is None:
+            return 0.0
+        return max(0.0, BUG_COOLDOWN_SECONDS - (time.monotonic() - last))
+
+    async def handle_bug_command(self, interaction: discord.Interaction) -> None:
+        """Open the bug report form for any member, in the server's bug channel only."""
+        if interaction.guild_id is None:
+            await interaction.response.send_message(GUILD_ONLY_MESSAGE, ephemeral=True)
+            return
+        settings = self.store.get(interaction.guild_id)
+        if not settings.bugs_ready:
+            await interaction.response.send_message(
+                "Приём баг-репортов на этом сервере не включён.", ephemeral=True
+            )
+            return
+        if interaction.channel_id != settings.bug_channel_id:
+            await interaction.response.send_message(
+                f"Баг-репорты принимаются в канале <#{settings.bug_channel_id}>.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        wait = self._bug_cooldown_left(settings.guild_id, interaction.user.id)
+        if wait > 0:
+            await interaction.response.send_message(
+                f"Вы только что отправили репорт. Следующий можно через {int(wait) + 1} сек.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(BugReportModal(bot=self))
+
+    async def handle_bug_submit(self, interaction: discord.Interaction, *, title: str, details: str) -> None:
+        """Write a submitted bug report into the server's task sheet."""
+        if interaction.guild_id is None:
+            await interaction.response.send_message(GUILD_ONLY_MESSAGE, ephemeral=True)
+            return
+        settings = self.store.get(interaction.guild_id)
+        source = self.source_for(settings)
+        if not settings.bugs_ready or source is None:
+            await interaction.response.send_message(
+                "Приём баг-репортов на этом сервере не включён.", ephemeral=True
+            )
+            return
+        cleaned_title = " ".join(title.split())
+        if not cleaned_title:
+            await interaction.response.send_message("Опишите баг хотя бы парой слов.", ephemeral=True)
+            return
+        key = (settings.guild_id, interaction.user.id)
+        if self._bug_cooldown_left(*key) > 0:
+            await interaction.response.send_message(
+                "Вы только что отправили репорт. Попробуйте чуть позже.", ephemeral=True
+            )
+            return
+        # Reserve the slot before the slow sheet write so a double submit cannot create two rows
+        self._bug_last_report[key] = time.monotonic()
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        now = datetime.now(settings.timezone)
+        reporter = f"Discord /bug: {interaction.user} ({interaction.user.id}), {now.strftime('%d.%m.%Y %H:%M')}"
+        try:
+            async with self.guild_lock(settings.guild_id):
+                task_id = await source.append_task(
+                    title=cleaned_title,
+                    details=details.strip(),
+                    reporter=reporter,
+                    status=settings.bug_status,
+                    task_type=BUG_TASK_TYPE,
+                    updated_at=now.strftime("%d.%m.%Y %H:%M"),
+                )
+        except DataSourceError as exc:
+            self._bug_last_report.pop(key, None)
+            logger.error("Guild %d: could not save /bug report: %s", settings.guild_id, exc)
+            await interaction.followup.send(
+                "❌ Не удалось сохранить репорт. Попробуйте позже — мы уже знаем о проблеме.",
+                ephemeral=True,
+            )
+            return
+
+        logger.info(
+            "Guild %d: bug report %s saved from user %d.", settings.guild_id, task_id, interaction.user.id
+        )
+        await interaction.followup.send(
+            f"✅ Спасибо! Репорт записан под номером **{task_id}**. Разработчики его посмотрят.",
+            ephemeral=True,
+        )
+
+    async def handle_setup_bugs(
+        self,
+        interaction: discord.Interaction,
+        *,
+        channel: discord.TextChannel | None = None,
+        status: str | None = None,
+        disable: bool = False,
+    ) -> None:
+        settings = await self._authorize_admin(interaction, "setup bugs")
+        if settings is None:
+            return
+
+        changes: dict[str, Any] = {}
+        lines: list[str] = []
+        if disable:
+            changes["bug_channel_id"] = None
+            lines.append("✅ Приём баг-репортов выключен.")
+        elif channel is not None:
+            if channel.guild.id != settings.guild_id:
+                await interaction.response.send_message("Канал должен быть на этом сервере.", ephemeral=True)
+                return
+            changes["bug_channel_id"] = channel.id
+            lines.append(f"✅ Игроки могут писать `/bug` в {channel.mention}.")
+        if status is not None:
+            changes["bug_status"] = status
+
+        if not changes:
+            current = (
+                f"<#{settings.bug_channel_id}>" if settings.bug_channel_id is not None else "*выключены*"
+            )
+            await interaction.response.send_message(
+                f"Баг-репорты: {current}, статус новых строк **{settings.bug_status}**.\n"
+                "Укажите `channel`, `status` или `disable:True`.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        try:
+            updated = self.store.update(settings.guild_id, **changes)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        if status is not None:
+            lines.append(f"✅ Новые репорты получают статус **{updated.bug_status}**.")
+        if updated.bug_channel_id is not None and not updated.has_sheet:
+            lines.append("⚠️ Таблица не подключена — сначала `/setup sheet`.")
+        logger.info("Guild %d: bug report settings updated: %s", settings.guild_id, changes)
+        await interaction.response.send_message(
+            "\n".join(lines),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )

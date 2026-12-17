@@ -123,6 +123,57 @@ def build_update_batch(title: str, tasks: Sequence[Task]) -> UpdateBatch:
     )
 
 
+def _fits_one_message(batch: UpdateBatch, image_url: str | None) -> bool:
+    try:
+        build_embeds(batch, include_preview_footer=False, image_url=image_url)
+    except EmbedLimitError:
+        return False
+    return True
+
+
+def split_update_batches(
+    title: str,
+    tasks: Sequence[Task],
+    *,
+    image_url: str | None = None,
+) -> tuple[list[UpdateBatch], list[Task]]:
+    """Split tasks into consecutive batches that each fit into one Discord message.
+
+    Returns (batches, oversized): `oversized` are tasks whose note alone is too long for a message.
+    When more than one batch is needed, titles get a " (1/N)" suffix.
+    """
+    whole = build_update_batch(title, tasks)
+    if not whole.lines:
+        return [], []
+    if _fits_one_message(whole, image_url):
+        return [whole], []
+
+    # Reserve room for the " (NN/NN)" suffix while packing
+    probe_title = f"{title} (99/99)"
+    groups: list[list[Task]] = []
+    oversized: list[Task] = []
+    current: list[Task] = []
+    for task in whole.tasks:
+        candidate = [*current, task]
+        if _fits_one_message(build_update_batch(probe_title, candidate), image_url):
+            current = candidate
+            continue
+        if not _fits_one_message(build_update_batch(probe_title, [task]), image_url):
+            oversized.append(task)
+            continue
+        groups.append(current)
+        current = [task]
+    if current:
+        groups.append(current)
+
+    total = len(groups)
+    batches = [
+        build_update_batch(f"{title} ({index}/{total})" if total > 1 else title, group)
+        for index, group in enumerate(groups, start=1)
+    ]
+    return batches, oversized
+
+
 # Sections offered by the manual /patch_note form: (task type, form label, placeholder)
 MANUAL_SECTIONS: tuple[tuple[str | None, str, str], ...] = (
     ("Фича", "🆕 New — новое", "Каждая строка — отдельный пункт"),

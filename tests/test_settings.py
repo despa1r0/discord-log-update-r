@@ -114,3 +114,33 @@ def test_load_legacy_settings(tmp_path: Path) -> None:
 def test_normalize_statuses_rejects_empty() -> None:
     with pytest.raises(ValueError):
         normalize_statuses(["", "   "])
+
+
+def test_bug_settings_default_and_old_database_is_migrated(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE guild_settings (guild_id INTEGER PRIMARY KEY, update_channel_id INTEGER, "
+        "news_channel_id INTEGER, manager_role_id INTEGER, spreadsheet_id TEXT, sheet_name TEXT, "
+        "statuses TEXT NOT NULL, news_enabled INTEGER NOT NULL DEFAULT 1, greeting TEXT, "
+        "image_filename TEXT, timezone TEXT NOT NULL, created_at TEXT, updated_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO guild_settings (guild_id, spreadsheet_id, statuses, timezone) VALUES (7, 's', '[\"Готово\"]', 'UTC')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = GuildSettingsStore(db_path)
+    settings = store.get(7)
+    assert settings.spreadsheet_id == "s"
+    assert settings.bug_channel_id is None and settings.bug_status == "Новый"
+    assert settings.bugs_ready is False
+
+    updated = store.update(7, bug_channel_id=600, bug_status="  Бэклог ")
+    assert updated.bugs_ready is True and updated.bug_status == "Бэклог"
+    with pytest.raises(ValueError):
+        store.update(7, bug_status="   ")
+    store.close()

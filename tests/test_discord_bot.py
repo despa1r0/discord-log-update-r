@@ -9,7 +9,7 @@ import discord
 import pytest
 
 from bot.config import Config, LegacyConfig
-from bot.discord_bot import ManualPatchModal, PreviewView, StatusSelectView, UpdateLoggerBot
+from bot.discord_bot import BugReportModal, ManualPatchModal, PreviewView, StatusSelectView, UpdateLoggerBot
 from bot.formatter import build_manual_batch, build_update_batch
 from bot.models import Task
 from bot.settings import GuildSettingsStore
@@ -634,11 +634,13 @@ def test_setup_show_lists_checklist_and_email(tmp_path: Path) -> None:
 def test_setup_group_is_admin_only_and_commands_are_global(tmp_path: Path) -> None:
     bot, _, _ = _make_bot(tmp_path)
     names = {command.name for command in bot.tree.get_commands()}
-    assert names == {"update", "patch_note", "statuses", "news_config", "setup"}
+    assert names == {"update", "patch_note", "statuses", "news_config", "setup", "bug"}
+    # /bug is for players: no default permission restriction
+    assert bot.tree.get_command("bug").default_permissions is None
     setup = bot.tree.get_command("setup")
     assert isinstance(setup, discord.app_commands.Group)
     assert setup.default_permissions is not None and setup.default_permissions.manage_guild
-    assert {sub.name for sub in setup.commands} == {"show", "sheet", "channels", "role", "timezone"}
+    assert {sub.name for sub in setup.commands} == {"show", "sheet", "channels", "role", "timezone", "bugs"}
 
 
 # --- lifecycle & migration ----------------------------------------------------------------------
@@ -688,5 +690,142 @@ def test_legacy_single_server_settings_are_imported_once(tmp_path: Path) -> None
         bot.store.update(GUILD, update_channel_id=201)
         await bot.migrate_legacy_config()
         assert bot.store.get(GUILD).update_channel_id == 201
+
+    asyncio.run(_run())
+
+
+# --- oversized auto-posts -----------------------------------------------------------------------
+
+
+def test_poll_splits_batch_that_exceeds_one_message(tmp_path: Path) -> None:
+    async def _run() -> None:
+        tasks = [
+            Task(f"p-{i}", f"PYA-{i}", i, f"T{i}", "Фича", f"Feature {i}: " + "x" * 400)
+            for i in range(1, 31)
+        ]
+        bot, source, _ = _make_bot(tmp_path, source=_make_source(tasks))
+        _configure(bot)
+        channel, _ = _make_channel(500)
+        bot.get_channel = MagicMock(return_value=channel)
+
+        assert await bot.poll_guild_news_once(bot.store.get(GUILD)) is True
+
+        assert channel.send.await_count >= 2
+        released = [task for call in source.mark_tasks_released.await_args_list for task in call.args[0]]
+        assert sorted(task.display_id for task in released) == sorted(task.display_id for task in tasks)
+        labels = [call.args[1] for call in source.mark_tasks_released.await_args_list]
+        assert labels[0].startswith("Update") and f"(1/{len(labels)})" in labels[0]
+
+    asyncio.run(_run())
+
+
+# --- /bug ---------------------------------------------------------------------------------------
+
+
+def _bug_interaction(member: discord.Member, channel_id: int = 600) -> MagicMock:
+    interaction = _make_interaction(member)
+    interaction.channel_id = channel_id
+    return interaction
+
+
+def test_bug_is_off_until_enabled(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bot, _, _ = _make_bot(tmp_path)
+        _configure(bot)
+        interaction = _bug_interaction(_make_member(5, []))
+        await bot.handle_bug_command(interaction)
+        assert "не включён" in interaction.response.send_message.call_args.args[0]
+        interaction.response.send_modal.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_bug_only_in_its_channel_and_open_to_any_member(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bot, _, _ = _make_bot(tmp_path)
+        _configure(bot, bug_channel_id=600, manager_role_id=300)
+        player = _make_member(5, [])
+
+        wrong = _bug_interaction(player, channel_id=601)
+        await bot.handle_bug_command(wrong)
+        assert "<#600>" in wrong.response.send_message.call_args.args[0]
+
+        right = _bug_interaction(player)
+        await bot.handle_bug_command(right)
+        assert isinstance(right.response.send_modal.call_args.args[0], BugReportModal)
+
+    asyncio.run(_run())
+
+
+def test_bug_submit_appends_row_and_applies_cooldown(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bot, source, _ = _make_bot(tmp_path)
+        source.append_task = AsyncMock(return_value="102")
+        _configure(bot, bug_channel_id=600, bug_status="Бэклог")
+        player = _make_member(5, [])
+
+        interaction = _bug_interaction(player)
+        await bot.handle_bug_submit(interaction, title="  Пэт   пропал ", details="После ребирфа")
+
+        kwargs = source.append_task.call_args.kwargs
+        assert kwargs["title"] == "Пэт пропал"
+        assert kwargs["details"] == "После ребирфа"
+        assert kwargs["status"] == "Бэклог"
+        assert kwargs["task_type"] == "Баг"
+        assert "(5)" in kwargs["reporter"]
+        assert "**102**" in interaction.followup.send.call_args.args[0]
+
+        again = _bug_interaction(player)
+        await bot.handle_bug_command(again)
+        assert "через" in again.response.send_message.call_args.args[0]
+        again.response.send_modal.assert_not_awaited()
+
+        other_player = _bug_interaction(_make_member(6, []))
+        await bot.handle_bug_command(other_player)
+        other_player.response.send_modal.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_bug_submit_failure_does_not_start_cooldown(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bot, source, _ = _make_bot(tmp_path)
+        source.append_task = AsyncMock(side_effect=GoogleSheetsAPIError("down", status_code=503))
+        _configure(bot, bug_channel_id=600)
+        player = _make_member(5, [])
+
+        interaction = _bug_interaction(player)
+        await bot.handle_bug_submit(interaction, title="Crash", details="")
+        assert interaction.followup.send.call_args.args[0].startswith("❌")
+
+        retry = _bug_interaction(player)
+        await bot.handle_bug_command(retry)
+        retry.response.send_modal.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_setup_bugs_enables_sets_status_and_disables(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bot, _, _ = _make_bot(tmp_path)
+        _configure(bot)
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 600
+        channel.guild = SimpleNamespace(id=GUILD)
+        channel.mention = "<#600>"
+
+        player = _make_interaction(_make_member(5, []))
+        await bot.handle_setup_bugs(player, channel=channel)
+        assert bot.store.get(GUILD).bug_channel_id is None
+
+        admin = _make_interaction(_admin())
+        await bot.handle_setup_bugs(admin, channel=channel, status="Бэклог")
+        settings = bot.store.get(GUILD)
+        assert settings.bug_channel_id == 600 and settings.bug_status == "Бэклог"
+        assert "/bug" in bot.setup_overview(settings)
+
+        admin = _make_interaction(_admin())
+        await bot.handle_setup_bugs(admin, disable=True)
+        assert bot.store.get(GUILD).bug_channel_id is None
 
     asyncio.run(_run())

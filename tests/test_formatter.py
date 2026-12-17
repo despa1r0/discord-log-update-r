@@ -171,3 +171,22 @@ def test_build_manual_batch_groups_sections_and_has_no_tasks() -> None:
         ("Bug Fixes", "Fixed lag"),
         ("Other", "Misc tweak"),
     ]
+
+
+def test_split_update_batches_keeps_small_batch_whole_and_splits_large_one() -> None:
+    from bot.formatter import build_embeds, split_update_batches
+
+    small = [Task("p-1", "PYA-1", 1, "T1", "Фича", "Short note.")]
+    batches, oversized = split_update_batches("Update 17.12", small)
+    assert [b.title for b in batches] == ["Update 17.12"] and oversized == []
+
+    many = [Task(f"p-{i}", f"PYA-{i}", i, f"T{i}", "Баг", f"Fix {i} " + "y" * 500) for i in range(1, 26)]
+    too_long = Task("p-big", "PYA-99", 99, "Big", "Фича", "z" * 5000)
+    batches, oversized = split_update_batches("Update 17.12", [*many, too_long])
+    assert oversized == [too_long]
+    assert len(batches) > 1
+    assert batches[0].title == f"Update 17.12 (1/{len(batches)})"
+    for batch in batches:
+        build_embeds(batch, include_preview_footer=False)  # each fits in one message
+    covered = sorted(task.display_id for batch in batches for task in batch.tasks)
+    assert covered == sorted(task.display_id for task in many)

@@ -30,6 +30,10 @@ COL_STATUS = "Статус"
 COL_TYPE = "Тип"
 COL_PLAYER_NOTE = "Для игроков"
 COL_RELEASE = "Релиз"
+# Optional columns filled by /bug reports when the sheet has them
+COL_DESCRIPTION = "Описание"
+COL_SOURCE = "Источник"
+COL_UPDATED = "Обновлено"
 
 REQUIRED_COLUMNS = (COL_STATUS, COL_PLAYER_NOTE, COL_RELEASE)
 ROW_ID_PREFIX = "ROW-"
@@ -46,8 +50,8 @@ class GoogleSheetsAPIError(DataSourceError):
     def user_message(self) -> str:
         if self.status_code == 401:
             return (
-                "Ошибка авторизации Google Sheets (401): проверьте ключ Service Account "
-                "(GOOGLE_SERVICE_ACCOUNT_FILE / GOOGLE_SERVICE_ACCOUNT_JSON)."
+                "Ошибка авторизации Google Sheets (401): ключ сервисного аккаунта бота недействителен. "
+                "Сообщите владельцу бота."
             )
         if self.status_code == 403:
             return (
@@ -56,8 +60,8 @@ class GoogleSheetsAPIError(DataSourceError):
             )
         if self.status_code == 404:
             return (
-                "Google-таблица или лист не найдены (404): проверьте GOOGLE_SPREADSHEET_ID "
-                "и GOOGLE_SHEET_NAME."
+                "Google-таблица или лист не найдены (404): проверьте ссылку и имя листа "
+                "в /setup sheet."
             )
         if self.status_code == 429:
             return "Google Sheets API ограничил частоту запросов (429). Попробуйте чуть позже."
@@ -292,6 +296,8 @@ class GoogleSheetsClient:
     ) -> None:
         self._spreadsheet_id = spreadsheet_id
         self._sheet_name = sheet_name.strip() if sheet_name and sheet_name.strip() else None
+        # True when the tab was given explicitly; otherwise it is auto-detected and may be re-detected
+        self._sheet_name_configured = self._sheet_name is not None
         self._max_retries = max_retries
         self._base_backoff = base_backoff
         self._sleep = sleep_func
@@ -325,7 +331,13 @@ class GoogleSheetsClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        retry_network_errors: bool = True,
     ) -> dict[str, Any]:
+        """Send a request with retries.
+
+        retry_network_errors=False is for non-idempotent writes (appending a row): a timeout may mean the
+        write already happened, and retrying would duplicate it.
+        """
         last_error: GoogleSheetsAPIError | None = None
 
         for attempt in range(self._max_retries + 1):
@@ -354,7 +366,7 @@ class GoogleSheetsClient:
                 last_error = GoogleSheetsAPIError(
                     f"Google Sheets network error on {method} {path}: {exc}"
                 )
-                if attempt < self._max_retries:
+                if attempt < self._max_retries and retry_network_errors:
                     delay = self._compute_backoff(attempt)
                     logger.warning(
                         "Google Sheets network error (%s %s), retry %d/%d in %.2fs: %s",
@@ -440,7 +452,7 @@ class GoogleSheetsClient:
         return float(self._base_backoff * (2**attempt) + jitter)
 
     async def _resolve_sheet_title(self) -> str:
-        """Return GOOGLE_SHEET_NAME, or auto-detect the tab whose row 1 has the required columns."""
+        """Return the configured tab, or auto-detect the tab whose row 1 has the required columns."""
         if self._sheet_name:
             return self._sheet_name
 
@@ -483,7 +495,7 @@ class GoogleSheetsClient:
             else:
                 logger.warning(
                     "No Google Sheet tab has all required columns (%s); falling back to the first tab %r. "
-                    "Set GOOGLE_SHEET_NAME explicitly.",
+                    "Set the tab explicitly with /setup sheet.",
                     ", ".join(REQUIRED_COLUMNS),
                     chosen,
                 )
@@ -493,6 +505,22 @@ class GoogleSheetsClient:
         return chosen
 
     async def _read_all_rows(self) -> tuple[str, list[list[str]]]:
+        try:
+            return await self._read_all_rows_once()
+        except GoogleSheetsAPIError as exc:
+            # An auto-detected tab may have been renamed or deleted: detect it again once
+            if exc.status_code != 400 or self._sheet_name_configured or self._sheet_name is None:
+                raise
+            logger.warning(
+                "Reading tab %r of spreadsheet %s failed (%s); detecting the tasks tab again.",
+                self._sheet_name,
+                self._spreadsheet_id,
+                exc,
+            )
+            self._sheet_name = None
+            return await self._read_all_rows_once()
+
+    async def _read_all_rows_once(self) -> tuple[str, list[list[str]]]:
         sheet_title = await self._resolve_sheet_title()
         a1_range = f"{_quote_sheet_title(sheet_title)}!A:ZZ"
         encoded_range = quote(a1_range, safe="")
@@ -517,7 +545,7 @@ class GoogleSheetsClient:
             raise GoogleSheetsAPIError(
                 f"В первой строке Google-таблицы{where} не найдены обязательные колонки: "
                 + ", ".join(missing)
-                + ". Проверьте заголовки или укажите нужный лист в GOOGLE_SHEET_NAME.",
+                + ". Проверьте заголовки или укажите нужный лист в /setup sheet.",
                 code="missing_columns",
             )
 
@@ -694,6 +722,88 @@ class GoogleSheetsClient:
         except GoogleSheetsAPIError as exc:
             logger.error("Failed to batch-update Google Sheets 'Релиз' cells: %s", exc)
             return [(task, exc) for task in tasks]
+
+    async def append_task(
+        self,
+        *,
+        title: str,
+        details: str,
+        reporter: str,
+        status: str,
+        task_type: str,
+        updated_at: str,
+    ) -> str:
+        """Append a new task row (used by /bug) and return its ID.
+
+        The ID is the largest numeric ID in the sheet plus one. Optional columns (Описание, Источник,
+        Обновлено, Тип) are filled when the sheet has them; otherwise details and reporter go into Задача.
+        Values are written RAW, so player text can never become a formula.
+        """
+        sheet_title, rows = await self._read_all_rows()
+        if not rows:
+            raise GoogleSheetsAPIError(
+                f"Лист «{sheet_title}» пустой: в первой строке должны быть заголовки колонок.",
+                code="missing_columns",
+            )
+        header_map = _build_header_map(rows[0])
+        self._require_headers(header_map, sheet_title)
+        idx_title = header_map.get(COL_TITLE.casefold())
+        if idx_title is None:
+            raise GoogleSheetsAPIError(
+                f"В первой строке листа «{sheet_title}» нет колонки «{COL_TITLE}».",
+                code="missing_columns",
+            )
+
+        idx_id = header_map.get(COL_ID.casefold())
+        next_number = 1
+        if idx_id is not None:
+            numbers = [
+                int(row[idx_id].strip())
+                for row in rows[1:]
+                if idx_id < len(row) and row[idx_id].strip().isdigit()
+            ]
+            next_number = max(numbers, default=0) + 1
+        new_id = str(next_number) if idx_id is not None else f"{ROW_ID_PREFIX}{len(rows) + 1}"
+
+        cells: dict[int, str] = {}
+        title_text = title.strip()
+        extra: list[str] = []
+        idx_description = header_map.get(COL_DESCRIPTION.casefold())
+        idx_source = header_map.get(COL_SOURCE.casefold())
+        if details.strip():
+            if idx_description is not None:
+                cells[idx_description] = details.strip()
+            else:
+                extra.append(details.strip())
+        if idx_source is not None:
+            cells[idx_source] = reporter
+        else:
+            extra.append(reporter)
+        if extra:
+            title_text = "\n".join([title_text, *extra])
+        cells[idx_title] = title_text
+        cells[header_map[COL_STATUS.casefold()]] = status
+        if idx_id is not None:
+            cells[idx_id] = new_id
+        for column, value in ((COL_TYPE, task_type), (COL_UPDATED, updated_at)):
+            idx = header_map.get(column.casefold())
+            if idx is not None:
+                cells[idx] = value
+
+        row_values = [""] * (max(cells) + 1)
+        for idx, value in cells.items():
+            row_values[idx] = value
+
+        encoded_range = quote(f"{_quote_sheet_title(sheet_title)}!A1", safe="")
+        await self._request(
+            "POST",
+            f"/spreadsheets/{self._spreadsheet_id}/values/{encoded_range}:append",
+            params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+            json_body={"values": [row_values]},
+            retry_network_errors=False,
+        )
+        logger.info("Appended task %s to Google Sheets tab %r.", new_id, sheet_title)
+        return new_id
 
     async def _current_release_ranges(self, tasks: Sequence[Task]) -> list[str]:
         """Return the 'Релиз' cell for each task, re-located by its ID in case rows moved.
