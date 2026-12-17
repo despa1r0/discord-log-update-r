@@ -6,6 +6,8 @@ services:
     env_file:
       - .env
     environment:
+      DATABASE_PATH: /app/data/bot.db
+      # Old single-server settings file, imported once into the database
       SETTINGS_PATH: /app/data/settings.json
     volumes:
       - bot_data:/app/data

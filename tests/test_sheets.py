@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from bot.models import NotionTask
+from bot.models import Task
 from bot.sheets import (
     GOOGLE_SHEETS_API_BASE_URL,
     GoogleSheetsAPIError,
@@ -205,9 +205,9 @@ def test_mark_tasks_released_relocates_moved_rows_by_id() -> None:
         return httpx.Response(200, json={"totalUpdatedCells": 3})
 
     tasks = [
-        NotionTask("'Задачи'!F2", "PYA-12", 12, "T1", "Фича", "Line 1"),
-        NotionTask("'Задачи'!F3", "PYA-15", 15, "T2", "Баг", "Line 2"),
-        NotionTask("'Задачи'!F7", "ROW-7", 7, "T7", "Баг", "No id row"),
+        Task("'Задачи'!F2", "PYA-12", 12, "T1", "Фича", "Line 1"),
+        Task("'Задачи'!F3", "PYA-15", 15, "T2", "Баг", "Line 2"),
+        Task("'Задачи'!F7", "ROW-7", 7, "T7", "Баг", "No id row"),
     ]
 
     async def _run() -> None:
@@ -238,7 +238,7 @@ def test_mark_tasks_released_falls_back_to_cached_cells_when_reread_fails() -> N
         captured.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={})
 
-    tasks = [NotionTask("'Задачи'!K11", "10", 10, "T", "Фича", "Line")]
+    tasks = [Task("'Задачи'!K11", "10", 10, "T", "Фича", "Line")]
 
     async def _run() -> None:
         client = _make_sheets_client(handler, sheet_name="Задачи")
@@ -359,5 +359,208 @@ def test_sheets_retries_on_429_and_5xx() -> None:
         assert tasks == []
         assert attempts == 3
         assert sleeps[0] == 1.0
+
+    asyncio.run(_run())
+
+
+def test_parse_spreadsheet_id_from_link_or_bare_id() -> None:
+    from bot.sheets import parse_spreadsheet_id
+
+    sheet_id = "1EK7CZA-1-im7zRWLP5KsjlhHl75LF3zpI7ALbddiSzQ"
+    assert parse_spreadsheet_id(f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit?gid=1#gid=1") == sheet_id
+    assert parse_spreadsheet_id(f"  {sheet_id}  ") == sheet_id
+    with pytest.raises(ValueError):
+        parse_spreadsheet_id("https://example.com/not-a-sheet")
+
+
+def test_client_factory_caches_clients_and_shares_http_pool() -> None:
+    from bot.sheets import SheetsClientFactory
+
+    async def fake_token() -> str:
+        return "t"
+
+    async def _run() -> None:
+        factory = SheetsClientFactory(token_provider=fake_token, service_account_email="bot@x.iam.gserviceaccount.com")
+        a1 = factory.client_for("sheet-A")
+        a2 = factory.client_for("sheet-A")
+        a_named = factory.client_for("sheet-A", "Задачи")
+        b = factory.client_for("sheet-B")
+        assert a1 is a2
+        assert a1 is not a_named and a1 is not b
+        assert a1._client is b._client  # shared connection pool
+        assert factory.service_account_email.endswith("gserviceaccount.com")
+        await factory.aclose()
+
+    asyncio.run(_run())
+
+
+def test_inspect_reports_tab_rows_and_statuses() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/values/" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "values": [
+                        REAL_HEADER,
+                        ["1", "A", "Бэклог", "Баг"],
+                        ["2", "B", "Готово", "Фича", "", "", "", "", "", "Note", ""],
+                        [],
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"sheets": []})
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler, sheet_name="Задачи")
+        info = await client.inspect()
+        assert info.sheet_title == "Задачи"
+        assert info.task_rows == 2
+        assert info.statuses == ("Бэклог", "Готово")
+
+    asyncio.run(_run())
+
+
+def test_inspect_rejects_sheet_without_required_columns() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"values": [["PRINT YOUR ANIMAL: готовность проекта"]]})
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler, sheet_name="Сводка")
+        with pytest.raises(GoogleSheetsAPIError) as exc_info:
+            await client.inspect()
+        assert "Сводка" in exc_info.value.user_message()
+
+    asyncio.run(_run())
+
+
+def test_append_task_writes_raw_row_with_next_id_and_optional_columns() -> None:
+    appended: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            assert request.url.path.endswith(":append")
+            assert request.url.params["valueInputOption"] == "RAW"
+            assert request.url.params["insertDataOption"] == "INSERT_ROWS"
+            appended.append(json.loads(request.content))
+            return httpx.Response(200, json={})
+        return httpx.Response(
+            200,
+            json={
+                "values": [
+                    ["ID", "Задача", "Описание", "Статус", "Тип", "Источник", "Обновлено", "Для игроков", "Релиз"],
+                    ["7", "A", "", "Готово"],
+                    ["41", "B", "", "Бэклог"],
+                    ["x", "C", "", "Бэклог"],
+                ]
+            },
+        )
+
+    async def _run() -> str:
+        client = _make_sheets_client(handler, sheet_name="Задачи")
+        try:
+            return await client.append_task(
+                title="=HYPERLINK(1)",
+                details="steps",
+                reporter="Discord /bug: p (5)",
+                status="Новый",
+                task_type="Баг",
+                updated_at="17.12.2026 13:00",
+            )
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(_run()) == "42"
+    assert appended[0]["values"] == [
+        ["42", "=HYPERLINK(1)", "steps", "Новый", "Баг", "Discord /bug: p (5)", "17.12.2026 13:00"]
+    ]
+
+
+def test_append_task_without_optional_columns_puts_details_into_title() -> None:
+    appended: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            appended.append(json.loads(request.content))
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={"values": [["Задача", "Статус", "Для игроков", "Релиз"]]})
+
+    async def _run() -> str:
+        client = _make_sheets_client(handler, sheet_name="Задачи")
+        try:
+            return await client.append_task(
+                title="Crash", details="on phone", reporter="Discord /bug: p (5)",
+                status="Новый", task_type="Баг", updated_at="",
+            )
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(_run()) == "ROW-2"
+    assert appended[0]["values"] == [["Crash\non phone\nDiscord /bug: p (5)", "Новый"]]
+
+
+def test_append_task_is_not_retried_on_network_error() -> None:
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        if request.method == "POST":
+            posts += 1
+            raise httpx.ReadTimeout("timeout", request=request)
+        return httpx.Response(200, json={"values": [["Задача", "Статус", "Для игроков", "Релиз"]]})
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler, sheet_name="Задачи")
+        try:
+            with pytest.raises(GoogleSheetsAPIError):
+                await client.append_task(
+                    title="Crash", details="", reporter="r", status="Новый", task_type="Баг", updated_at="",
+                )
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+    assert posts == 1
+
+
+def test_auto_detected_tab_is_detected_again_after_rename() -> None:
+    tabs = ["Задачи"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v4/spreadsheets/sheet-id-123":
+            return httpx.Response(200, json={"sheets": [{"properties": {"title": t}} for t in tabs]})
+        if "/values/" in request.url.path:
+            requested = request.url.path.split("/values/")[1]
+            if tabs[0] not in requested:
+                return httpx.Response(400, json={"error": {"code": 400, "message": "Unable to parse range"}})
+            return httpx.Response(
+                200,
+                json={"values": [["Задача", "ID", "Статус", "Тип", "Для игроков", "Релиз"],
+                                 ["T", "1", "Готово", "Фича", "Note", ""]]},
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler)
+        try:
+            assert len(await client.fetch_pending_tasks(["Готово"])) == 1
+            tabs[0] = "Tasks"
+            assert len(await client.fetch_pending_tasks(["Готово"])) == 1
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_configured_tab_is_not_silently_replaced() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"code": 400, "message": "Unable to parse range"}})
+
+    async def _run() -> None:
+        client = _make_sheets_client(handler, sheet_name="Old")
+        try:
+            with pytest.raises(GoogleSheetsAPIError):
+                await client.fetch_pending_tasks(["Готово"])
+        finally:
+            await client.aclose()
 
     asyncio.run(_run())
